@@ -1,3 +1,4 @@
+pub mod question_retention;
 pub mod questions;
 use std::{
     io,
@@ -65,8 +66,10 @@ impl Store {
         };
         store.init_schema()?;
         store.init_question_schema()?;
+        store.init_question_retention_schema()?;
         let stale_cutoff = stale_instance_cutoff();
         store.claim_instance_lock(&stale_cutoff)?;
+        store.backfill_question_retention_origin()?;
         // A restart does not authorize replaying a partially dispatched turn.
         // Keep its input available and surface uncertainty for a human retry.
         {
@@ -579,7 +582,7 @@ impl Store {
     pub fn set_session_codex_thread(&self, key: SessionKey, codex_thread_id: &str) -> Result<()> {
         self.update_session_field(
             key,
-            "UPDATE sessions SET question_epoch=question_epoch+CASE WHEN codex_thread_id IS NOT ?3 THEN 1 ELSE 0 END, codex_thread_id = ?3, force_fresh_thread = 0, updated_at = ?4 WHERE chat_id = ?1 AND thread_id = ?2",
+            "UPDATE sessions SET manual_generation=manual_generation+CASE WHEN codex_thread_id IS NOT ?3 THEN 1 ELSE 0 END, question_epoch=question_epoch+CASE WHEN codex_thread_id IS NOT ?3 THEN 1 ELSE 0 END, codex_thread_id = ?3, force_fresh_thread = 0, updated_at = ?4 WHERE chat_id = ?1 AND thread_id = ?2",
             params![key.chat_id, key.thread_id, codex_thread_id, now_string()],
         )
     }
@@ -626,7 +629,7 @@ impl Store {
         self.update_session_field(
             key,
             "UPDATE sessions
-             SET question_epoch=question_epoch+1, session_title = ?3,
+             SET manual_generation=manual_generation+1, question_epoch=question_epoch+1, session_title = ?3,
                  codex_thread_id = ?4,
                  force_fresh_thread = ?5,
                  cwd = ?6,
@@ -666,7 +669,7 @@ impl Store {
         self.update_session_field(
             key,
             "UPDATE sessions
-             SET question_epoch=question_epoch+1, codex_thread_id = NULL, force_fresh_thread = 1, busy = 0, last_assistant_text = NULL, updated_at = ?3
+             SET manual_generation=manual_generation+1, question_epoch=question_epoch+1, codex_thread_id = NULL, force_fresh_thread = 1, busy = 0, last_assistant_text = NULL, updated_at = ?3
              WHERE chat_id = ?1 AND thread_id = ?2",
             params![key.chat_id, key.thread_id, now_string()],
         )
@@ -675,7 +678,7 @@ impl Store {
     pub fn set_session_cwd(&self, key: SessionKey, cwd: &Path) -> Result<()> {
         self.update_session_field(
             key,
-            "UPDATE sessions SET question_epoch=question_epoch+1, cwd = ?3, updated_at = ?4 WHERE chat_id = ?1 AND thread_id = ?2",
+            "UPDATE sessions SET manual_generation=manual_generation+1, question_epoch=question_epoch+1, cwd = ?3, updated_at = ?4 WHERE chat_id = ?1 AND thread_id = ?2",
             params![
                 key.chat_id,
                 key.thread_id,

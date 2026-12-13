@@ -36,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 pub struct CodexRunner {
     binary: PathBuf,
     shared_app_server: bool,
+    question_retention: bool,
 }
 pub struct RunSummary {
     pub codex_thread_id: Option<String>,
@@ -61,6 +62,13 @@ pub enum CodexEvent {
     FinalAnswerStarted,
     RuntimeState(RuntimeState),
     ThreadStarted(String),
+    /// Awaited private authorization immediately before a question-related write.
+    BeforeProviderWrite {
+        kind: crate::question_retention::DispatchKind,
+        thread_id: String,
+        question_update_id: Option<i64>,
+        request_id: Option<NativeRequestId>,
+    },
     ApprovalRequest(CodexApprovalRequest),
     UserInputRequest {
         id: NativeRequestId,
@@ -120,6 +128,8 @@ pub type CodexSteerResponse = std::result::Result<(), CodexSteerError>;
 pub struct CodexSteerRequest {
     /// User text to append to the in-flight turn.
     pub text: String,
+    /// Native ingress reference only; never serialized into model input.
+    pub question_update_id: Option<i64>,
     /// Completion channel reports acceptance, definite rejection or uncertainty.
     pub response: oneshot::Sender<CodexSteerResponse>,
 }
@@ -245,10 +255,15 @@ impl CodexRunner {
         Self {
             binary,
             shared_app_server: false,
+            question_retention: false,
         }
     }
     pub fn with_shared_app_server(mut self, shared: bool) -> Self {
         self.shared_app_server = shared;
+        self
+    }
+    pub fn with_question_retention(mut self, enabled: bool) -> Self {
+        self.question_retention = enabled;
         self
     }
     pub fn build_review_command(
@@ -395,16 +410,7 @@ impl CodexRunner {
         if let Some(spec) = self.build_review_command(session, request) {
             return run_review_turn(spec, cancel, on_event).await;
         }
-        run_app_server_turn(
-            &self.binary,
-            self.shared_app_server,
-            session,
-            request,
-            cancel,
-            steer_rx,
-            &mut on_event,
-        )
-        .await
+        run_app_server_turn(self, session, request, cancel, steer_rx, &mut on_event).await
     }
 }
 
@@ -484,8 +490,7 @@ impl CodexDeviceAuthSession {
 }
 
 async fn run_app_server_turn<F, Fut>(
-    binary: &Path,
-    shared_app_server: bool,
+    runner: &CodexRunner,
     session: &SessionRecord,
     request: &TurnRequest,
     cancel: CancellationToken,
@@ -496,6 +501,9 @@ where
     F: FnMut(CodexEvent) -> Fut,
     Fut: std::future::Future<Output = Result<CodexEventOutcome>>,
 {
+    let binary = &runner.binary;
+    let shared_app_server = runner.shared_app_server;
+    let question_retention = runner.question_retention;
     let mut process = AppServerProcess::spawn(binary, shared_app_server).await?;
     process.initialize().await?;
     if let Some(mode) = session.collaboration_mode {
@@ -532,6 +540,15 @@ where
         stderr_text: String::new(),
     };
     let _ = on_event(CodexEvent::ThreadStarted(thread_id.clone())).await?;
+    if question_retention {
+        let _ = on_event(CodexEvent::BeforeProviderWrite {
+            kind: crate::question_retention::DispatchKind::Start,
+            thread_id: thread_id.clone(),
+            question_update_id: None,
+            request_id: None,
+        })
+        .await?;
+    }
     let turn_request_id = process
         .send_request(
             "turn/start",
@@ -567,6 +584,7 @@ where
             if open_inputs.remove(&id).is_some() && !cancelled && !cancel.is_cancelled() {
                 match decision {
                     Ok(UserInputDecision::Answers(answers)) => {
+                        if question_retention {let _ = on_event(CodexEvent::BeforeProviderWrite{kind:crate::question_retention::DispatchKind::Answers,thread_id:thread_id.clone(),question_update_id:None,request_id:Some(id.clone())}).await?;}
                         process.send_result(&id, serde_json::to_value(answers)?).await?;
                         submitted_inputs.insert(id);
                     }
@@ -588,7 +606,7 @@ where
             match steer {
                 Some(steer) => {
                     if let Some(turn_id)=active_turn_id.as_deref() {
-                        send_steer_request(&mut process,&thread_id,turn_id,steer,&mut pending_steers).await?;
+                        if let Err(error)=if question_retention {on_event(CodexEvent::BeforeProviderWrite{kind:crate::question_retention::DispatchKind::Steer,thread_id:thread_id.clone(),question_update_id:steer.question_update_id,request_id:None}).await}else{Ok(CodexEventOutcome::None)} {let _=steer.response.send(Err(CodexSteerError::Rejected(format!("native question authority held: {error:#}"))));}else{send_steer_request(&mut process,&thread_id,turn_id,steer,&mut pending_steers).await?;}
                     } else {
                         queued_steers.push_back(steer);
                     }
@@ -658,7 +676,7 @@ where
             }
             if let Some(turn_id)=active_turn_id.as_deref() {
                 while let Some(steer)=queued_steers.pop_front() {
-                    send_steer_request(&mut process,&thread_id,turn_id,steer,&mut pending_steers).await?;
+                    if let Err(error)=if question_retention {on_event(CodexEvent::BeforeProviderWrite{kind:crate::question_retention::DispatchKind::Steer,thread_id:thread_id.clone(),question_update_id:steer.question_update_id,request_id:None}).await}else{Ok(CodexEventOutcome::None)} {let _=steer.response.send(Err(CodexSteerError::Rejected(format!("native question authority held: {error:#}"))));}else{send_steer_request(&mut process,&thread_id,turn_id,steer,&mut pending_steers).await?;}
                 }
             }
           }
@@ -1052,7 +1070,7 @@ where
     loop {
         tokio::select! {
           _=cancel.cancelled()=>{terminate_child(&mut child).await; let _=stderr_task.await; bail!("codex turn cancelled");}
-          next_line=stdout_lines.next_line()=>{match next_line.context("reading codex stdout failed")?{Some(line)=>{if let Some(event)=parse_exec_event(&line)?{match &event{CodexEvent::ThreadStarted(thread_id)=>summary.codex_thread_id=Some(thread_id.clone()),CodexEvent::AssistantText(text)|CodexEvent::CommentaryCompleted(text)|CodexEvent::FinalAnswerCompleted(text)=>summary.assistant_text=text.clone(),CodexEvent::RuntimeState(_)|CodexEvent::FinalAnswerStarted|CodexEvent::Progress(_)|CodexEvent::ApprovalRequest(_)|CodexEvent::UserInputRequest { .. }|CodexEvent::UserInputClosed(_)|CodexEvent::UserInputAnswered(_)=>{}} let _ = on_event(event).await?;}},None=>break,}}
+          next_line=stdout_lines.next_line()=>{match next_line.context("reading codex stdout failed")?{Some(line)=>{if let Some(event)=parse_exec_event(&line)?{match &event{CodexEvent::ThreadStarted(thread_id)=>summary.codex_thread_id=Some(thread_id.clone()),CodexEvent::AssistantText(text)|CodexEvent::CommentaryCompleted(text)|CodexEvent::FinalAnswerCompleted(text)=>summary.assistant_text=text.clone(),CodexEvent::BeforeProviderWrite{..}|CodexEvent::RuntimeState(_)|CodexEvent::FinalAnswerStarted|CodexEvent::Progress(_)|CodexEvent::ApprovalRequest(_)|CodexEvent::UserInputRequest { .. }|CodexEvent::UserInputClosed(_)|CodexEvent::UserInputAnswered(_)=>{}} let _ = on_event(event).await?;}},None=>break,}}
         }
     }
     let status = child.wait().await.context("waiting for codex failed")?;

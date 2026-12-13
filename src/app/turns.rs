@@ -21,7 +21,14 @@ pub(super) async fn process_turn(
             .store
             .question_set(token)?
             .context("late question origin missing")?;
-        if !shared.store.question_late_state(&origin)?.0 {
+        let state = if shared.config.telegram.question_retention_v1 {
+            shared
+                .store
+                .question_late_state_with_retention(&origin, true)?
+        } else {
+            shared.store.question_late_state(&origin)?
+        };
+        if !state.0 {
             bail!("late question dispatch held: binding, stop or uncertainty");
         }
     }
@@ -152,7 +159,10 @@ pub(super) async fn process_turn(
         Some(token) => shared.store.question_set(token)?.is_some_and(|origin| {
             shared
                 .store
-                .question_late_state(&origin)
+                .question_late_state_with_retention(
+                    &origin,
+                    shared.config.telegram.question_retention_v1,
+                )
                 .is_ok_and(|state| state.0)
         }),
         None => true,
@@ -166,6 +176,7 @@ pub(super) async fn process_turn(
                 let approval_cancel = cancel.clone();
                 let requester_user_id = queued.request.from_user_id;
                 let session_key = session.key;
+                let question_update_id=queued.update_id;
                 let preserve_thread_binding = queued.request.review_mode.is_none();
                 move |event| {
                     let sink = sink.clone();
@@ -173,11 +184,16 @@ pub(super) async fn process_turn(
                     let cancel = approval_cancel.clone();
                     async move {
                         match event {
+                            CodexEvent::BeforeProviderWrite{kind,thread_id,question_update_id:steer_update,request_id}=>{
+                                let update=if kind==crate::question_retention::DispatchKind::Start {question_update_id}else{steer_update};
+                                if cancel.is_cancelled() {bail!("native turn cancelled before provider write");}
+                                super::question_retention::before_write(&shared,session_key,turn_id,&thread_id,kind,update,request_id.as_ref()).await?;
+                                if cancel.is_cancelled() {bail!("native turn cancelled before provider write");}
+                                Ok(CodexEventOutcome::None)
+                            }
                             CodexEvent::ThreadStarted(thread_id) => {
                                 if preserve_thread_binding {
-                                    shared
-                                        .store
-                                        .set_session_codex_thread(session_key, &thread_id)?;
+                                    super::question_retention::binding(&shared,session_key,requester_user_id,&thread_id).await?;
                                     if super::rename::sync_native_title(&shared, session_key).await.is_err() {
                                         let _ = send_markdown_message(
                                             &shared.telegram,
@@ -796,7 +812,8 @@ impl LiveTurnSink {
             CodexEvent::ThreadStarted(thread_id) => {
                 tracing::debug!("codex thread started: {thread_id}");
             }
-            CodexEvent::UserInputRequest { .. }
+            CodexEvent::BeforeProviderWrite { .. }
+            | CodexEvent::UserInputRequest { .. }
             | CodexEvent::UserInputClosed(_)
             | CodexEvent::UserInputAnswered(_) => {}
             CodexEvent::ApprovalRequest(request) => {
