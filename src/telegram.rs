@@ -1,8 +1,8 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     error::Error,
     fmt,
-    sync::Arc,
+    sync::{Arc, Mutex as StdMutex},
     time::{Duration, Instant},
 };
 
@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use reqwest::StatusCode;
 use reqwest::multipart::{Form, Part};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use tokio::sync::Mutex;
+use tokio::sync::Notify;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
@@ -479,6 +479,98 @@ impl TelegramClient {
         .await
     }
 
+    /// Scope is created by the activity owner before cancellation/mutex wait.
+    pub(crate) fn begin_activity_cleanup(&self, chat_id: i64) -> ActivityCleanupLease {
+        self.outbound.cleanup_lease(chat_id, ACTIVITY_HTTP_DEADLINE)
+    }
+
+    pub(crate) async fn delete_activity_anchor(
+        &self,
+        chat_id: i64,
+        message_id: i64,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<bool, ActivityOutboundError> {
+        self.post_activity(
+            chat_id,
+            "deleteMessage",
+            serde_json::json!({"chat_id": chat_id, "message_id": message_id}),
+            cancel,
+            |_| Ok(()),
+            ActivityRequestBudget::DEFAULT,
+        )
+        .await
+    }
+
+    pub(crate) async fn delete_activity_cleanup(
+        &self,
+        lease: &ActivityCleanupLease,
+        message_id: i64,
+    ) -> std::result::Result<bool, ActivityOutboundError> {
+        self.post_cleanup(
+            lease,
+            "deleteMessage",
+            &serde_json::json!({
+                "chat_id": lease.chat_id, "message_id": message_id,
+            }),
+        )
+        .await
+    }
+
+    pub(crate) async fn edit_activity_cleanup(
+        &self,
+        lease: &ActivityCleanupLease,
+        message_id: i64,
+        text: String,
+    ) -> std::result::Result<Message, ActivityOutboundError> {
+        self.post_cleanup(
+            lease,
+            "editMessageText",
+            &EditMessageText::html(lease.chat_id, message_id, text),
+        )
+        .await
+    }
+
+    async fn post_cleanup<T, R>(
+        &self,
+        lease: &ActivityCleanupLease,
+        method: &str,
+        payload: &T,
+    ) -> std::result::Result<R, ActivityOutboundError>
+    where
+        T: Serialize + ?Sized,
+        R: DeserializeOwned,
+    {
+        if !Arc::ptr_eq(&self.outbound, &lease.outbound)
+            || !self.outbound.wait_for(lease.chat_id, Some(lease.id)).await
+        {
+            return Err(ActivityOutboundError::NotDispatched(anyhow::anyhow!(
+                "activity cleanup lease expired or foreign"
+            )));
+        }
+        let remaining = lease.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ActivityOutboundError::NotDispatched(anyhow::anyhow!(
+                "activity cleanup deadline before HTTP"
+            )));
+        }
+        // One attempt. The lease deadline includes the pre-HTTP wait and receipt.
+        let result = match tokio::time::timeout(
+            remaining,
+            self.post_with_timeout(method, Some(payload), remaining),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(anyhow::anyhow!(
+                "activity cleanup HTTP/receipt deadline exceeded"
+            )),
+        };
+        if let Err(error) = &result {
+            self.outbound.note_retry_after(lease.chat_id, error).await;
+        }
+        result.map_err(ActivityOutboundError::Dispatched)
+    }
+
     async fn post_activity<T, R>(
         &self,
         chat_id: i64,
@@ -728,31 +820,132 @@ impl TelegramClient {
 
 #[derive(Debug)]
 struct OutboundRateLimiter {
-    state: Mutex<OutboundLimiterState>,
+    // Only short in-memory scheduling decisions; never held across IO/await.
+    state: StdMutex<OutboundSchedule>,
+    changed: Notify,
 }
 
+#[derive(Debug, Default)]
+struct OutboundSchedule {
+    rate: OutboundLimiterState,
+    cleanup: VecDeque<CleanupSlot>,
+    next_id: u64,
+}
+#[derive(Debug)]
+struct CleanupSlot {
+    id: u64,
+    chat_id: i64,
+    deadline: Instant,
+}
+
+pub(crate) struct ActivityCleanupLease {
+    outbound: Arc<OutboundRateLimiter>,
+    id: u64,
+    chat_id: i64,
+    deadline: Instant,
+}
+impl Drop for ActivityCleanupLease {
+    fn drop(&mut self) {
+        self.outbound
+            .state
+            .lock()
+            .expect("outbound scheduling mutex poisoned")
+            .cleanup
+            .retain(|slot| slot.id != self.id);
+        self.outbound.changed.notify_waiters();
+    }
+}
 impl Default for OutboundRateLimiter {
     fn default() -> Self {
         Self {
-            state: Mutex::new(OutboundLimiterState::default()),
+            state: StdMutex::new(OutboundSchedule::default()),
+            changed: Notify::new(),
         }
     }
 }
 
+impl OutboundSchedule {
+    fn admit(
+        &mut self,
+        chat_id: i64,
+        cleanup_id: Option<u64>,
+        now: Instant,
+    ) -> Option<Result<(), Instant>> {
+        self.cleanup.retain(|slot| slot.deadline > now);
+        let deadline = match cleanup_id {
+            Some(id) => Some(
+                self.cleanup
+                    .iter()
+                    .find(|slot| slot.id == id && slot.chat_id == chat_id)?
+                    .deadline,
+            ),
+            None => None,
+        };
+        let result = match self.cleanup.iter().find(|slot| slot.chat_id == chat_id) {
+            Some(first) if cleanup_id != Some(first.id) => Err(first.deadline),
+            _ => self.rate.acquire(chat_id, now),
+        };
+        // A backoff/next slot can be later than this lease. Wake at expiry even
+        // without the caller's outer timeout; never hold priority past its budget.
+        Some(result.map_err(|next| deadline.map_or(next, |limit| next.min(limit))))
+    }
+}
+
 impl OutboundRateLimiter {
+    fn cleanup_lease(self: &Arc<Self>, chat_id: i64, budget: Duration) -> ActivityCleanupLease {
+        let deadline = Instant::now() + budget;
+        let id = {
+            let mut state = self
+                .state
+                .lock()
+                .expect("outbound scheduling mutex poisoned");
+            state.next_id = state
+                .next_id
+                .checked_add(1)
+                .expect("cleanup sequence exhausted");
+            let id = state.next_id;
+            state.cleanup.push_back(CleanupSlot {
+                id,
+                chat_id,
+                deadline,
+            });
+            id
+        };
+        self.changed.notify_waiters();
+        ActivityCleanupLease {
+            outbound: self.clone(),
+            id,
+            chat_id,
+            deadline,
+        }
+    }
+
     async fn wait(&self, chat_id: i64) {
+        let admitted = self.wait_for(chat_id, None).await;
+        debug_assert!(admitted); // An ordinary request has no expiring lease.
+    }
+
+    async fn wait_for(&self, chat_id: i64, cleanup_id: Option<u64>) -> bool {
         loop {
+            // Register before checking state, so dropping a lease cannot lose a wakeup.
+            let changed = self.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
             let next = {
-                let mut state = self.state.lock().await;
-                state.acquire(chat_id, Instant::now())
+                let mut state = self
+                    .state
+                    .lock()
+                    .expect("outbound scheduling mutex poisoned");
+                let now = Instant::now();
+                state.admit(chat_id, cleanup_id, now)
             };
             match next {
-                Ok(()) => return,
-                Err(next_at) => {
+                None => return false,
+                Some(Ok(())) => return true,
+                Some(Err(next_at)) => {
+                    // A blocked ready caller sleeps on notify/deadline, never spins.
                     let wait = next_at.saturating_duration_since(Instant::now());
-                    if !wait.is_zero() {
-                        sleep(wait).await;
-                    }
+                    tokio::select! { _ = sleep(wait) => {}, _ = &mut changed => {} }
                 }
             }
         }
@@ -765,8 +958,12 @@ impl OutboundRateLimiter {
     }
 
     async fn backoff(&self, chat_id: i64, retry_after: u64) {
-        let mut state = self.state.lock().await;
-        state.backoff(chat_id, Instant::now(), retry_after);
+        self.state
+            .lock()
+            .expect("outbound scheduling mutex poisoned")
+            .rate
+            .backoff(chat_id, Instant::now(), retry_after);
+        self.changed.notify_waiters();
     }
 }
 
@@ -1246,6 +1443,107 @@ mod rate_limit_tests {
     use super::*;
 
     #[test]
+    fn cleanup_priority_is_fifo_per_chat_and_preserves_rate_spacing() {
+        let limiter = Arc::new(OutboundRateLimiter::default());
+        let first = limiter.cleanup_lease(-11, ACTIVITY_HTTP_DEADLINE);
+        let second = limiter.cleanup_lease(-11, ACTIVITY_HTTP_DEADLINE);
+        let now = Instant::now();
+        {
+            let mut state = limiter.state.lock().unwrap();
+            assert_eq!(state.rate.acquire(-11, now), Ok(()));
+            let slot = now + outbound_interval_for_chat(-11);
+            // Even a ready ordinary/cosmetic caller cannot take the cleanup slot.
+            assert_eq!(state.admit(-11, None, slot), Some(Err(first.deadline)));
+            assert_eq!(
+                state.admit(-11, Some(second.id), slot),
+                Some(Err(first.deadline))
+            );
+            assert_eq!(state.admit(-11, Some(first.id), now), Some(Err(slot)));
+            assert_eq!(state.admit(-11, Some(first.id), slot), Some(Ok(())));
+            // Priority does not bypass either global or group rate budgets.
+            assert_eq!(
+                state.admit(12, None, slot),
+                Some(Err(slot + Duration::from_millis(40)))
+            );
+            assert_eq!(
+                state.admit(12, None, slot + Duration::from_millis(40)),
+                Some(Ok(()))
+            );
+            assert_eq!(
+                state.admit(-11, Some(first.id), slot),
+                Some(Err(first.deadline))
+            );
+        }
+        drop(first);
+        let mut state = limiter.state.lock().unwrap();
+        assert_eq!(
+            state.admit(-11, Some(second.id), now),
+            Some(Err(second.deadline))
+        );
+        // Ordinary traffic becomes eligible without any permanent reservation.
+        state.cleanup.clear();
+        let after = now + outbound_interval_for_chat(-11) * 2;
+        assert_eq!(state.admit(-11, None, after), Some(Ok(())));
+    }
+
+    #[tokio::test]
+    async fn cleanup_drop_wakes_waiters_and_other_chats_remain_live() {
+        let limiter = Arc::new(OutboundRateLimiter::default());
+        let lease = limiter.cleanup_lease(-11, ACTIVITY_HTTP_DEADLINE);
+        // Another chat uses its own available slot while this chat is reserved.
+        limiter.wait(12).await;
+        let mut ordinary = Box::pin(limiter.wait(-11));
+        assert!(
+            tokio::time::timeout(Duration::ZERO, &mut ordinary)
+                .await
+                .is_err()
+        );
+        drop(lease);
+        tokio::time::timeout(Duration::from_secs(1), ordinary)
+            .await
+            .unwrap();
+        assert!(limiter.state.lock().unwrap().cleanup.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cancelled_cleanup_scope_releases_priority_and_expiry_is_pre_http() {
+        let limiter = Arc::new(OutboundRateLimiter::default());
+        let lease = limiter.cleanup_lease(-11, ACTIVITY_HTTP_DEADLINE);
+        assert!(
+            tokio::time::timeout(Duration::ZERO, async move {
+                let _lease = lease;
+                std::future::pending::<()>().await;
+            })
+            .await
+            .is_err()
+        );
+        assert!(limiter.state.lock().unwrap().cleanup.is_empty());
+        limiter.wait(-11).await;
+        let expired = limiter.cleanup_lease(-11, Duration::ZERO);
+        assert!(!limiter.wait_for(-11, Some(expired.id)).await);
+        assert!(limiter.state.lock().unwrap().cleanup.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cleanup_queue_deadline_expires_before_a_later_rate_slot() {
+        let limiter = Arc::new(OutboundRateLimiter::default());
+        limiter.wait(-11).await;
+        let lease = limiter.cleanup_lease(-11, Duration::from_millis(20));
+        assert!(
+            !tokio::time::timeout(
+                Duration::from_secs(1),
+                limiter.wait_for(-11, Some(lease.id))
+            )
+            .await
+            .unwrap()
+        );
+        assert!(limiter.state.lock().unwrap().cleanup.is_empty());
+        // Expiration did not consume the next group slot.
+        let state = limiter.state.lock().unwrap();
+        assert!(state.rate.next_available_at(-11, Instant::now()) > Instant::now());
+    }
+
+    #[test]
     fn outbound_limiter_spaces_group_messages() {
         let mut state = OutboundLimiterState::default();
         let now = Instant::now();
@@ -1570,6 +1868,18 @@ mod activity_outbound_tests {
             200,
             serde_json::json!({"ok":true,"result":{"message_id":id,"chat":{"id":-11,"type":"supergroup"},"message_thread_id":7}}),
         )
+    }
+
+    #[tokio::test]
+    async fn expired_cleanup_lease_never_starts_http() {
+        let (api, server) = crate::telegram::tests::serve_api(vec![]);
+        let client = TelegramClient::new("synthetic".into(), api);
+        let expired = client.outbound.cleanup_lease(-11, Duration::ZERO);
+        assert!(matches!(
+            client.delete_activity_cleanup(&expired, 11).await,
+            Err(ActivityOutboundError::NotDispatched(_))
+        ));
+        assert!(server.join().unwrap().is_empty());
     }
 
     #[tokio::test]
