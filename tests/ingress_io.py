@@ -6,6 +6,7 @@ Every token, HOME, CODEX_HOME, workspace, SQLite DB and server is synthetic.
 Reports behavior without encoding candidate-specific expected assertions.
 """
 import base64
+import contextlib
 import hashlib
 import html
 import http.server
@@ -21,6 +22,9 @@ import sys
 import tempfile
 import threading
 import time
+
+from ingress_transport import (NORMAL_SECONDS, READINESS_SECONDS, STALLED_SECONDS,
+                               TEARDOWN_SECONDS, OwnedNativeServer, proxy_source, transport_probe)
 
 BINARY = str(pathlib.Path(sys.argv[1]).resolve())
 
@@ -140,6 +144,79 @@ def missing_binding_barrier_probe():
                       'other_scopes_unchanged':True}), flush=True)
 
 
+def wait_for_initial_turns(db_path, native_acks, *, timeout=READINESS_SECONDS,
+                           clock=time.monotonic, wait=None, on_pending=None):
+    """Observe exact durable starts AND native ACKs before injecting a steer."""
+    deadline = clock() + timeout
+    wait = wait or threading.Event().wait
+    rows, acknowledged = [], set()
+    while True:
+        try:
+            with contextlib.closing(sqlite3.connect(db_path, timeout=0)) as db:
+                rows = db.execute(
+                    'SELECT i.update_id,i.status,t.status,s.chat_id,s.thread_id,'
+                    's.codex_thread_id,s.busy FROM incoming_updates i '
+                    'JOIN turns t ON t.id=i.turn_id JOIN sessions s ON s.id=t.session_id '
+                    'WHERE i.update_id BETWEEN 1 AND 5 ORDER BY i.update_id').fetchall()
+        except sqlite3.OperationalError as error:
+            if 'locked' not in str(error).lower(): raise
+            rows = []  # Never admit from a previous snapshot after a failed read.
+        acknowledged = native_acks()
+        durable = len(rows) == 5 and all(
+            row[:5] == (number, 'started', 'running', 99 + number, 6 + number)
+            and row[6] == 1 for number, row in enumerate(rows, 1))
+        threads = {row[5] for row in rows if row[5] is not None}
+        if durable and len(threads) == 5 and threads == acknowledged:
+            return rows
+        if on_pending is not None:
+            on_pending(rows, acknowledged)
+        remaining = deadline - clock()
+        if remaining <= 0:
+            raise AssertionError('initial five native turns not ready: '
+                                 f'rows={rows!r} acked={sorted(acknowledged)!r}')
+        wait(min(.02, remaining))
+
+
+def initial_turns_barrier_probe():
+    """Deterministically delay the fifth ACK and reject a never-ready target."""
+    with tempfile.TemporaryDirectory(prefix='telecodex-startup-barrier-') as name:
+        path = pathlib.Path(name) / 'state.sqlite'
+        with sqlite3.connect(path) as db:
+            db.executescript('CREATE TABLE incoming_updates(update_id,status,turn_id);'
+                             'CREATE TABLE turns(id,status,session_id);'
+                             'CREATE TABLE sessions(id,chat_id,thread_id,codex_thread_id,busy);')
+            for n in range(1, 6):
+                db.execute('INSERT INTO incoming_updates VALUES(?,?,?)', (n,'started',n))
+                db.execute('INSERT INTO turns VALUES(?,?,?)', (n,'running',n))
+                db.execute('INSERT INTO sessions VALUES(?,?,?,?,?)', (n,99+n,6+n,f'thread-{n}',1))
+            assert db.execute("SELECT count(*) FROM turns WHERE status='running'").fetchone() == (5,)
+        acks = {f'thread-{n}' for n in range(1, 5)}
+        ticks, probes = [0.0], []
+        def delay_last_ack(interval):
+            probes.append(interval)
+            ticks[0] += interval
+            acks.add('thread-5')
+        assert len(wait_for_initial_turns(path, lambda: set(acks), timeout=.1,
+                   clock=lambda: ticks[0], wait=delay_last_ack)) == 5
+        assert len(probes) == 1, probes  # A DB-only barrier would incorrectly return immediately.
+        acks.remove('thread-5')
+        ticks, probes = [0.0], []
+        def never_ready(interval):
+            probes.append(interval)
+            ticks[0] += interval
+        try:
+            wait_for_initial_turns(path, lambda: set(acks), timeout=.05,
+                                   clock=lambda: ticks[0], wait=never_ready)
+            raise AssertionError('missing native ACK incorrectly admitted the steer')
+        except AssertionError as error:
+            assert 'initial five native turns not ready' in str(error), error
+            assert 'thread-5' in str(error), error
+        assert len(probes) == 3 and ticks[0] == .05
+    print(json.dumps({'scenario':'initial_turns_barrier',
+                      'db_running_not_native_ready':True,
+                      'delayed_ack_waited':True,'never_ready_failed_bounded':True}),flush=True)
+
+
 def token_probe():
     with tempfile.TemporaryDirectory(prefix='telecodex-review-token-') as name:
         root = pathlib.Path(name)
@@ -192,7 +269,10 @@ import_desktop_history=false
 
 
 def scenario(mode):
-    stalled_steer = mode == 'stalled_steer'
+    stalled_steer = mode.startswith('stalled_steer')
+    delayed_startup = mode == 'stalled_steer_delayed_startup'
+    never_ready = mode == 'stalled_steer_never_ready'
+    case_seconds = STALLED_SECONDS if stalled_steer else NORMAL_SECONDS
     broker_batch = mode == 'broker_batch'
     broker_material = mode in ('broker_batch','broker_forwarded','broker_caption','broker_reply')
     retain_commentary = mode.startswith('retained_commentary') or broker_material
@@ -215,9 +295,25 @@ def scenario(mode):
         rpc = []
         rpc_lock = threading.Lock()
         continuation_state = {}
+        began = time.monotonic()
+        metadata, metadata_lock = [], threading.Lock()
+        native_acks, ack_lock = set(), threading.Lock()
+        delayed_release = threading.Event()
+        readiness_failures = []
+        turn_requests = [0]
+        def record(event, **fields):
+            with metadata_lock:
+                metadata.append({'at': round(time.monotonic() - began, 3),
+                                 'event': event, **fields})
 
         class Native(socketserver.BaseRequestHandler):
             def handle(self):
+                try:
+                    self.handle_rpc()
+                except OSError:
+                    if not self.server.stopping.is_set(): raise
+
+            def handle_rpc(self):
                 stream = self.request.makefile('rb')
                 headers = {}
                 while True:
@@ -238,6 +334,7 @@ def scenario(mode):
 
                 native_thread = f'synthetic-native-thread-{id(self)}'
                 native_turn = f'synthetic-native-turn-{id(self)}'
+                record('native_connected', connection=id(self))
 
                 def send(value):
                     if 'method' in value and value['method'].startswith(('turn/', 'item/', 'thread/status')):
@@ -270,6 +367,7 @@ def scenario(mode):
                         return
                     value = json.loads(data)
                     method, request_id = value.get('method'), value.get('id')
+                    record('rpc', connection=id(self), method=method, request_id=request_id)
                     with rpc_lock:
                         rpc.append((method, value.get('params')))
                     if method == 'initialize':
@@ -284,7 +382,16 @@ def scenario(mode):
                             send({'id': request_id, 'result': {'thread': {'id': 'synthetic-native-thread'}}})
                             send({'method': 'thread/started', 'params': {'thread': {'id': 'synthetic-native-thread'}}})
                     elif method == 'turn/start':
+                        with ack_lock:
+                            turn_requests[0] += 1
+                            ordinal = turn_requests[0]
+                        if (delayed_startup or never_ready) and ordinal == 5:
+                            record('delayed_start_waiting', thread=native_thread)
+                            if not delayed_release.wait(case_seconds + TEARDOWN_SECONDS): return
                         send({'id': request_id, 'result': {'turn': {'id': 'synthetic-native-turn'}}})
+                        with ack_lock:
+                            native_acks.add(native_thread)
+                        record('native_turn_ack', thread=native_thread)
                         started.set()
                         if retain_commentary:
                             if empty_messages:
@@ -366,30 +473,10 @@ def scenario(mode):
                             'id': 'synthetic-native-turn', 'status': 'failed',
                             'error': {'message': 'synthetic failure after accepting input'}}}})
 
-        class NativeServer(socketserver.ThreadingTCPServer):
-            allow_reuse_address = True
-            daemon_threads = True
-
-        native = NativeServer(('127.0.0.1', 0), Native)
+        native = OwnedNativeServer(('127.0.0.1', 0), Native)
         threading.Thread(target=native.serve_forever, daemon=True).start()
         fake = root / 'codex'
-        fake.write_text(f'''#!/usr/bin/python3
-import os,socket,sys,threading
-if sys.argv[1:]==['login','status']:
-    print('Logged in using synthetic local auth'); sys.exit(0)
-if sys.argv[1:]!=['app-server','proxy']: sys.exit(7)
-s=socket.create_connection(('127.0.0.1',{native.server_address[1]}),timeout=20)
-def upload():
-    while True:
-        data=os.read(0,8192)
-        if not data: break
-        s.sendall(data)
-threading.Thread(target=upload,daemon=True).start()
-while True:
-    data=s.recv(8192)
-    if not data: break
-    os.write(1,data)
-''')
+        fake.write_text(proxy_source(native.server_address[1], case_seconds + TEARDOWN_SECONDS))
         fake.chmod(0o700)
         polls, message_id = 0, 30
         downloads = []
@@ -438,6 +525,7 @@ while True:
                     with lock:
                         polls += 1
                         poll = polls
+                    if stalled_steer and poll <= 4: record('poll', number=poll)
                     if poll == 1:
                         result = [batch_update()] if broker_material else [update(1, '/status' if missing_binding else 'first human input')]
                         if stalled_steer:
@@ -448,19 +536,40 @@ while True:
                         if missing_binding:
                             changed = inject_missing_binding(root / 'state.sqlite')
                             assert changed == 1
+                        elif stalled_steer:
+                            def acknowledgements():
+                                with ack_lock: return set(native_acks)
+                            def pending(rows, acknowledged):
+                                with ack_lock:
+                                    waiting = turn_requests[0] == 5 and len(native_acks) == 4
+                                if delayed_startup and waiting:
+                                    record('release_delayed_start', durable_rows=len(rows))
+                                    delayed_release.set()
+                            try:
+                                wait_for_initial_turns(root / 'state.sqlite', acknowledgements,
+                                                       on_pending=pending)
+                                record('five_native_ready', count=len(acknowledgements()))
+                            except AssertionError as error:
+                                readiness_failures.append(str(error))
+                                record('readiness_failed', detail=str(error))
+                                result = []
+                                data = json.dumps({'ok':True,'result':result}).encode()
+                                self.send_response(200); self.send_header('Content-Length',str(len(data))); self.end_headers()
+                                try: self.wfile.write(data)
+                                except (BrokenPipeError, ConnectionResetError): pass
+                                return
                         else:
-                            started.wait(12)
-                        if stalled_steer:
-                            deadline = time.monotonic() + 8
-                            while time.monotonic() < deadline:
-                                with sqlite3.connect(root / 'state.sqlite') as db:
-                                    if db.execute("select count(*) from turns where status='running'").fetchone()[0] == 5: break
-                                time.sleep(.02)
+                            assert started.wait(12), 'first native turn did not start'
                         result = [update(6 if stalled_steer else 2, 'second human input')]
                     elif poll == 3 and stalled_steer:
-                        steered.wait(8)
-                        result = [dict(update(7, '/status'), message=dict(update(7, '/status')['message'], message_thread_id=8, chat={'id':101,'type':'private'})),
-                                  update(8, '/status')]
+                        if readiness_failures:
+                            result = []  # A failed startup must not start another phase or delay teardown.
+                        elif not steered.wait(READINESS_SECONDS):
+                            readiness_failures.append('native steer was not observed')
+                            result = []
+                        else:
+                            result = [dict(update(7, '/status'), message=dict(update(7, '/status')['message'], message_thread_id=8, chat={'id':101,'type':'private'})),
+                                      update(8, '/status')]
                     else:
                         time.sleep(.15)
                         result = []
@@ -526,7 +635,7 @@ import_desktop_history=false
         rows, sessions = [], []
         polling_while_steering = False
         other_topic_while_steering = False
-        deadline = time.monotonic() + (30 if stalled_steer else 18)
+        deadline = time.monotonic() + case_seconds
         try:
             while time.monotonic() < deadline and process.poll() is None:
                 try:
@@ -534,6 +643,7 @@ import_desktop_history=false
                         rows = db.execute('SELECT update_id,status,turn_id FROM incoming_updates ORDER BY update_id').fetchall()
                         sessions = db.execute('SELECT codex_thread_id FROM sessions').fetchall()
                     if stalled_steer:
+                        if readiness_failures: break
                         states = dict((id, status) for id, status, _ in rows)
                         if states.get(6) == 'steering':
                             polling_while_steering |= polls >= 4
@@ -562,6 +672,17 @@ import_desktop_history=false
                 steers = [p['input'][0]['text'] for m, p in rpc if m == 'turn/steer']
                 threads = [m for m, p in rpc if m in ('thread/start', 'thread/resume')]
             if stalled_steer:
+                print(json.dumps({'scenario':mode, 'timing_metadata':metadata, 'rows':rows, 'polls':polls}), flush=True)
+                if never_ready:
+                    assert readiness_failures and 'initial five native turns not ready' in readiness_failures[0], readiness_failures
+                    assert len(rows) == 5 and not steers and len(starts) == 5, (rows, starts, steers)
+                    assert not any(event['event'] == 'five_native_ready' for event in metadata)
+                    print(json.dumps({'scenario':mode,'readiness_failed_before_second_input':True,'no_steer_or_replay':True}),flush=True)
+                    return
+                assert not readiness_failures, readiness_failures
+                if delayed_startup:
+                    order = [event['event'] for event in metadata]
+                    assert order.index('delayed_start_waiting') < order.index('release_delayed_start'), order
                 assert polling_while_steering, (rows, polls, out[-1800:], err)
                 assert other_topic_while_steering, (rows, out[-1800:], err)
                 assert dict((id, status) for id, status, _ in rows) == {**dict.fromkeys(range(1,6),'started'),6:'undetermined',7:'handled',8:'handled'}, rows
@@ -653,18 +774,24 @@ import_desktop_history=false
                 process.wait()
             telegram.shutdown()
             telegram.server_close()
+            native.stopping.set()
+            delayed_release.set()
             native.shutdown()
+            native.close_active()
             native.server_close()
+            assert not native.active, 'fixture server sockets survived teardown'
 
 
 if __name__ == '__main__':
     missing_binding_barrier_probe()
+    initial_turns_barrier_probe()
+    print(json.dumps({'scenario':'proxy_lifetime', **transport_probe()}),flush=True)
     if len(sys.argv) > 2:
         for mode in sys.argv[2:]:
             scenario(mode)
     else:
         token_probe()
-        for mode in ['broker_batch','broker_forwarded','broker_caption','broker_reply', 'stalled_steer', 'accepted_steer', 'unacknowledged_steer', 'missing_saved_binding',
+        for mode in ['broker_batch','broker_forwarded','broker_caption','broker_reply', 'stalled_steer','stalled_steer_delayed_startup','stalled_steer_never_ready', 'accepted_steer', 'unacknowledged_steer', 'missing_saved_binding',
                      'retained_commentary_drafts', 'retained_commentary_preview',
                      'retained_commentary_only', 'retained_commentary_hidden',
                      'retained_commentary_hidden_drafts', 'retained_commentary_hidden_only',
