@@ -28,12 +28,16 @@ pub(super) async fn process_turn(
 
     let cancel = CancellationToken::new();
     *cancel_slot.lock().expect("cancel mutex poisoned") = Some(cancel.clone());
-    let mut chat_action_task = Some(spawn_chat_action_task(
-        shared.telegram.clone(),
-        session.key.chat_id,
-        Some(session.key.thread_id).filter(|value| *value != 0),
-        cancel.clone(),
-    ));
+    let mut chat_action_task = if shared.config.telegram.activity_indicator {
+        None
+    } else {
+        Some(spawn_chat_action_task(
+            shared.telegram.clone(),
+            session.key.chat_id,
+            Some(session.key.thread_id).filter(|value| *value != 0),
+            cancel.clone(),
+        ))
+    };
     let limits_inline = latest_limits_snapshot_from_shared(&shared)
         .await
         .map_err(|error| {
@@ -47,7 +51,9 @@ pub(super) async fn process_turn(
     let placeholder_text = render_placeholder_html(thinking_text, turn_banner.as_deref());
     let thread_id = Some(session.key.thread_id).filter(|value| *value != 0);
     let draft_id = turn_id;
-    let sink = if !shared.config.telegram.show_unfinished_messages {
+    let sink = if shared.config.telegram.activity_indicator
+        || !shared.config.telegram.show_unfinished_messages
+    {
         Arc::new(Mutex::new(LiveTurnSink::new_preview(
             shared.clone(),
             &session,
@@ -105,6 +111,14 @@ pub(super) async fn process_turn(
         )
         .await?
     };
+    let _activity_task = if shared.config.telegram.activity_indicator {
+        let (activity, task) =
+            super::activity::Activity::start(shared.clone(), session.key, turn_id).await;
+        sink.lock().await.activity = Some(activity);
+        Some(task)
+    } else {
+        None
+    };
     let mut runtime_request = queued.request.clone();
     enrich_audio_transcripts(&shared, &mut runtime_request, &turn_workspace, &sink).await;
     let runtime_request = prepare_runtime_request(&session, &runtime_request, &turn_workspace);
@@ -158,6 +172,7 @@ pub(super) async fn process_turn(
                                 Ok(CodexEventOutcome::None)
                             }
                             CodexEvent::ApprovalRequest(request) => {
+                                sink.lock().await.activity_phase(super::activity::Phase::Waiting).await;
                                 if let Err(error) = sink
                                     .lock()
                                     .await
@@ -178,6 +193,7 @@ pub(super) async fn process_turn(
                                     cancel,
                                 )
                                 .await?;
+                                sink.lock().await.activity_phase(super::activity::Phase::Running).await;
                                 Ok(CodexEventOutcome::Approval(decision))
                             }
                             CodexEvent::UserInputRequest {
@@ -185,6 +201,8 @@ pub(super) async fn process_turn(
                                 request,
                                 closed,
                             } => {
+                                sink.lock().await.activity_waiting.insert(format!("{id:?}"));
+                                sink.lock().await.activity_phase(super::activity::Phase::Waiting).await;
                                 let receiver = questions::begin_dialogue(
                                     shared,
                                     session_key,
@@ -198,6 +216,7 @@ pub(super) async fn process_turn(
                                 Ok(CodexEventOutcome::UserInput(receiver))
                             }
                             CodexEvent::UserInputClosed(id) => {
+                                sink.lock().await.activity_answered(&id).await;
                                 shared.store.resolve_question_answers(turn_id, &id, false)?;
                                 shared.pending_questions.lock().await.retain(|_, p| {
                                     p.local_turn_id != turn_id || p.request_id != id
@@ -205,6 +224,7 @@ pub(super) async fn process_turn(
                                 Ok(CodexEventOutcome::None)
                             }
                             CodexEvent::UserInputAnswered(id) => {
+                                sink.lock().await.activity_answered(&id).await;
                                 shared.store.resolve_question_answers(turn_id, &id, true)?;
                                 Ok(CodexEventOutcome::None)
                             }
@@ -230,6 +250,7 @@ pub(super) async fn process_turn(
     if let Some(chat_action_task) = chat_action_task.take() {
         let _ = chat_action_task.await;
     }
+    sink.lock().await.stop_activity().await;
     let final_result = async {
         match run_result {
             Ok(summary) => {
@@ -572,6 +593,9 @@ pub(super) fn saved_thread_is_unavailable(error: &anyhow::Error) -> bool {
 }
 
 struct LiveTurnSink {
+    activity: Option<Arc<Mutex<super::activity::Activity>>>,
+    activity_waiting: std::collections::HashSet<String>,
+    activity_final_started: bool,
     shared: Arc<AppShared>,
     session_key: SessionKey,
     messages: Vec<TelegramMessageRef>,
@@ -598,6 +622,9 @@ impl LiveTurnSink {
             String::new()
         };
         Self {
+            activity: None,
+            activity_waiting: Default::default(),
+            activity_final_started: false,
             shared,
             session_key: session.key,
             messages: placeholder.into_iter().collect(),
@@ -619,6 +646,9 @@ impl LiveTurnSink {
         draft_id: i64,
     ) -> Self {
         Self {
+            activity: None,
+            activity_waiting: Default::default(),
+            activity_final_started: false,
             shared,
             session_key: session.key,
             messages: Vec::new(),
@@ -633,8 +663,51 @@ impl LiveTurnSink {
         }
     }
 
+    async fn activity_phase(&mut self, phase: super::activity::Phase) {
+        if let Some(activity) = &self.activity {
+            let phase =
+                if phase == super::activity::Phase::Running && !self.activity_waiting.is_empty() {
+                    super::activity::Phase::Waiting
+                } else {
+                    phase
+                };
+            activity.lock().await.phase(phase);
+        }
+    }
+
+    async fn activity_answered(&mut self, id: &NativeRequestId) {
+        self.activity_waiting.remove(&format!("{id:?}"));
+        self.activity_phase(super::activity::Phase::Running).await;
+    }
+
+    async fn stop_activity(&mut self) {
+        if let Some(activity) = &self.activity {
+            activity.lock().await.stop().await;
+        }
+    }
+
     async fn handle_event(&mut self, event: CodexEvent) -> Result<()> {
+        if matches!(&event, CodexEvent::FinalAnswerCompleted(_)) {
+            self.stop_activity().await;
+        }
         match event {
+            CodexEvent::RuntimeState(state) => {
+                use super::activity::Phase;
+                use crate::codex::RuntimeState;
+                self.activity_phase(match state {
+                    RuntimeState::Running => Phase::Running,
+                    RuntimeState::Waiting => Phase::Waiting,
+                    RuntimeState::Paused => Phase::Paused,
+                    RuntimeState::Unknown => Phase::Unknown,
+                })
+                .await;
+                return Ok(());
+            }
+            CodexEvent::FinalAnswerStarted => {
+                self.activity_final_started = true;
+                self.stop_activity().await;
+                return Ok(());
+            }
             CodexEvent::AssistantText(ref text)
             | CodexEvent::CommentaryCompleted(ref text)
             | CodexEvent::FinalAnswerCompleted(ref text)
@@ -645,6 +718,9 @@ impl LiveTurnSink {
                 return Ok(());
             }
             CodexEvent::Progress(text) => {
+                if self.activity.is_some() {
+                    return Ok(());
+                }
                 if self.shared.config.telegram.show_unfinished_messages && !self.has_assistant_text
                 {
                     self.pending_text = progress_status_text(&text);
@@ -654,6 +730,11 @@ impl LiveTurnSink {
                 self.begin_next_message();
                 self.pending_text = text;
                 self.has_assistant_text = true;
+                // With unknown item phase, wait for the completed boundary rather
+                // than publishing a possible final delta above a live indicator.
+                if self.activity.is_some() && !self.activity_final_started {
+                    return Ok(());
+                }
             }
             CodexEvent::CommentaryCompleted(text) | CodexEvent::FinalAnswerCompleted(text) => {
                 self.begin_next_message();
@@ -665,6 +746,9 @@ impl LiveTurnSink {
                     anyhow::bail!("completed assistant publication was deferred by Telegram");
                 }
                 self.message_committed = true;
+                if self.activity.is_some() {
+                    let _ = self.shared.store.activity_dirty(self.session_key);
+                }
                 return Ok(());
             }
             CodexEvent::ThreadStarted(thread_id) => {
@@ -684,6 +768,9 @@ impl LiveTurnSink {
     }
 
     async fn set_progress(&mut self, text: impl Into<String>) -> Result<()> {
+        if self.activity.is_some() {
+            return Ok(());
+        }
         if self.shared.config.telegram.show_unfinished_messages && !self.has_assistant_text {
             self.pending_text = progress_status_text(&text.into());
             self.flush(false).await?;
@@ -692,6 +779,7 @@ impl LiveTurnSink {
     }
 
     async fn finish(&mut self, final_error: Option<String>) -> Result<()> {
+        self.stop_activity().await;
         if self.message_committed {
             if final_error.is_none() {
                 return Ok(());
@@ -741,7 +829,7 @@ impl LiveTurnSink {
 
     async fn flush_once(&mut self, force: bool) -> Result<bool> {
         if (!force && !self.shared.config.telegram.show_unfinished_messages)
-            || (force && self.pending_text.trim().is_empty())
+            || self.pending_text.trim().is_empty()
         {
             return Ok(true);
         }
@@ -1026,6 +1114,10 @@ async fn enrich_audio_transcripts(
             idx + 1,
             total
         );
+        sink.lock()
+            .await
+            .activity_phase(super::activity::Phase::Voice)
+            .await;
         if let Err(error) = sink.lock().await.set_progress(label).await {
             tracing::debug!("failed to update transcription progress: {error:#}");
         }
@@ -1785,5 +1877,46 @@ Hi. What should we do next?"
         let banner = turn_start_banner(Some("Limits: ok".to_string()), &session).unwrap();
 
         assert_eq!(banner, "Limits: ok");
+    }
+    #[tokio::test]
+    async fn activity_cleanup_failure_does_not_suppress_final_publication() {
+        let failed = (
+            403,
+            serde_json::json!({"ok":false,"description":"cannot delete"}),
+        );
+        let (mut sink, _dir, server) = delivery_sink(
+            vec![delivered(11), failed.clone(), failed, delivered(12)],
+            false,
+            false,
+            4096,
+        )
+        .await;
+        let (activity, _task) =
+            super::super::activity::Activity::start(sink.shared.clone(), sink.session_key, 71)
+                .await;
+        sink.activity = Some(activity);
+        sink.handle_event(CodexEvent::ThreadStarted("fixture-thread".to_string()))
+            .await
+            .unwrap();
+        sink.handle_event(CodexEvent::Progress("Running command".to_string()))
+            .await
+            .unwrap();
+        sink.handle_event(CodexEvent::FinalAnswerCompleted(
+            "Useful final answer".to_string(),
+        ))
+        .await
+        .unwrap();
+        sink.stop_activity().await; // Idempotent even after cosmetic failure.
+        sink.finish(None).await.unwrap();
+        assert_eq!(sink.last_flushed_text, "Useful final answer");
+        let calls = server.join().unwrap();
+        assert!(calls[2].0.contains("/deleteMessage "));
+        assert!(calls[3].0.contains("/editMessageText "));
+        assert!(calls[4].0.contains("/sendMessage "));
+        assert_eq!(calls[4].1["text"], "Useful final answer");
+        assert_eq!(
+            sink.shared.store.activity_messages().unwrap(),
+            vec![(71, sink.session_key.chat_id, Some(11))]
+        );
     }
 }

@@ -929,10 +929,69 @@ impl Store {
         Ok(())
     }
 
+    pub fn activity_intent(&self, turn_id: i64, key: SessionKey) -> Result<()> {
+        self.conn.lock().expect("store mutex poisoned").execute(
+            "INSERT INTO activity_messages(turn_id,chat_id,thread_id,state) VALUES (?1,?2,?3,'sending')
+             ON CONFLICT(turn_id) DO UPDATE SET message_id=NULL,dirty=0,state='sending'",
+            params![turn_id,key.chat_id,key.thread_id])?;
+        Ok(())
+    }
+
+    pub fn activity_receipt(&self, turn_id: i64, message_id: i64) -> Result<()> {
+        self.conn.lock().expect("store mutex poisoned").execute(
+            "UPDATE activity_messages SET message_id=?2,state='known' WHERE turn_id=?1",
+            params![turn_id, message_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn activity_clear(&self, turn_id: i64) -> Result<()> {
+        self.conn.lock().expect("store mutex poisoned").execute(
+            "DELETE FROM activity_messages WHERE turn_id=?1",
+            params![turn_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn activity_dirty(&self, key: SessionKey) -> Result<()> {
+        self.conn.lock().expect("store mutex poisoned").execute(
+            "UPDATE activity_messages SET dirty=1 WHERE chat_id=?1 AND thread_id=?2",
+            params![key.chat_id, key.thread_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn activity_needs_anchor(&self, turn_id: i64) -> Result<bool> {
+        Ok(self
+            .conn
+            .lock()
+            .expect("store mutex poisoned")
+            .query_row(
+                "SELECT dirty FROM activity_messages WHERE turn_id=?1",
+                params![turn_id],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    pub fn activity_messages(&self) -> Result<Vec<(i64, i64, Option<i64>)>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare("SELECT turn_id,chat_id,message_id FROM activity_messages")?;
+        Ok(stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     fn init_schema(&self) -> Result<()> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute_batch(
             "
+            CREATE TABLE IF NOT EXISTS activity_messages(
+                turn_id INTEGER PRIMARY KEY, chat_id INTEGER NOT NULL,
+                thread_id INTEGER NOT NULL, message_id INTEGER,
+                dirty INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS users(
                 tg_user_id INTEGER PRIMARY KEY,
                 role TEXT NOT NULL,

@@ -58,6 +58,8 @@ pub enum CodexEvent {
     AssistantText(String),
     CommentaryCompleted(String),
     FinalAnswerCompleted(String),
+    FinalAnswerStarted,
+    RuntimeState(RuntimeState),
     ThreadStarted(String),
     ApprovalRequest(CodexApprovalRequest),
     UserInputRequest {
@@ -67,6 +69,14 @@ pub enum CodexEvent {
     },
     UserInputClosed(NativeRequestId),
     UserInputAnswered(NativeRequestId),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum RuntimeState {
+    Running,
+    Waiting,
+    Paused,
+    Unknown,
 }
 
 #[derive(Debug, Clone)]
@@ -597,6 +607,7 @@ where
                     }
                     if let Some(turn_id)=result.as_ref().and_then(|v|v.get("turn")).and_then(|t|t.get("id")).and_then(Value::as_str){
                         active_turn_id=Some(turn_id.to_string());
+                        let _ = on_event(CodexEvent::RuntimeState(RuntimeState::Running)).await?;
                     }
                 } else if let Some(pending)=pending_steers.remove(&id) {
                     let _=pending.response.send(steer_response(&pending.expected_turn_id,result.as_ref(),error.as_ref()));
@@ -817,6 +828,7 @@ where
             {
                 *active_turn_id = Some(turn_id.to_string());
                 *assistant_message_completed = false;
+                let _ = on_event(CodexEvent::RuntimeState(RuntimeState::Running)).await?;
             }
         }
         "turn/completed" => {
@@ -841,6 +853,28 @@ where
             }
         }
         "thread/status/changed" => {
+            let status = params.get("status");
+            let state = match status.and_then(|s| s.get("type")).and_then(Value::as_str) {
+                Some("active")
+                    if status
+                        .and_then(|s| s.get("activeFlags"))
+                        .and_then(Value::as_array)
+                        .is_some_and(|flags| {
+                            flags.iter().any(|f| {
+                                matches!(
+                                    f.as_str(),
+                                    Some("waitingOnApproval" | "waitingOnUserInput")
+                                )
+                            })
+                        }) =>
+                {
+                    RuntimeState::Waiting
+                }
+                Some("active") => RuntimeState::Running,
+                Some("idle") => RuntimeState::Paused,
+                _ => RuntimeState::Unknown,
+            };
+            let _ = on_event(CodexEvent::RuntimeState(state)).await?;
             let is_idle = params
                 .get("status")
                 .and_then(|status| status.get("type"))
@@ -865,6 +899,9 @@ where
                 if item.get("type").and_then(Value::as_str) == Some("agentMessage") {
                     summary.assistant_text.clear();
                     *assistant_message_completed = false;
+                    if item.get("phase").and_then(Value::as_str) == Some("final_answer") {
+                        let _ = on_event(CodexEvent::FinalAnswerStarted).await?;
+                    }
                 }
                 if item.get("type").and_then(Value::as_str) == Some("commandExecution") {
                     let command = item
@@ -1015,7 +1052,7 @@ where
     loop {
         tokio::select! {
           _=cancel.cancelled()=>{terminate_child(&mut child).await; let _=stderr_task.await; bail!("codex turn cancelled");}
-          next_line=stdout_lines.next_line()=>{match next_line.context("reading codex stdout failed")?{Some(line)=>{if let Some(event)=parse_exec_event(&line)?{match &event{CodexEvent::ThreadStarted(thread_id)=>summary.codex_thread_id=Some(thread_id.clone()),CodexEvent::AssistantText(text)|CodexEvent::CommentaryCompleted(text)|CodexEvent::FinalAnswerCompleted(text)=>summary.assistant_text=text.clone(),CodexEvent::Progress(_)|CodexEvent::ApprovalRequest(_)|CodexEvent::UserInputRequest { .. }|CodexEvent::UserInputClosed(_)|CodexEvent::UserInputAnswered(_)=>{}} let _ = on_event(event).await?;}},None=>break,}}
+          next_line=stdout_lines.next_line()=>{match next_line.context("reading codex stdout failed")?{Some(line)=>{if let Some(event)=parse_exec_event(&line)?{match &event{CodexEvent::ThreadStarted(thread_id)=>summary.codex_thread_id=Some(thread_id.clone()),CodexEvent::AssistantText(text)|CodexEvent::CommentaryCompleted(text)|CodexEvent::FinalAnswerCompleted(text)=>summary.assistant_text=text.clone(),CodexEvent::RuntimeState(_)|CodexEvent::FinalAnswerStarted|CodexEvent::Progress(_)|CodexEvent::ApprovalRequest(_)|CodexEvent::UserInputRequest { .. }|CodexEvent::UserInputClosed(_)|CodexEvent::UserInputAnswered(_)=>{}} let _ = on_event(event).await?;}},None=>break,}}
         }
     }
     let status = child.wait().await.context("waiting for codex failed")?;
@@ -2573,5 +2610,73 @@ while True:
         assert!(assistant_message_completed);
         assert!(!turn_completed);
         assert_eq!(active_turn_id.as_deref(), Some("turn-1"));
+    }
+    #[tokio::test]
+    async fn structured_runtime_status_and_final_start_reach_presentation() {
+        let mut summary = RunSummary {
+            codex_thread_id: None,
+            assistant_text: String::new(),
+            stderr_text: String::new(),
+        };
+        let mut active = Some("turn-1".to_string());
+        let mut error = None;
+        let mut completed = false;
+        let mut assistant_completed = false;
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = events.clone();
+        let mut emit = move |event| {
+            observed.lock().unwrap().push(event);
+            async { Ok(CodexEventOutcome::None) }
+        };
+        for status in [
+            json!({"type":"active","activeFlags":["waitingOnUserInput"]}),
+            json!({"type":"idle"}),
+            json!({"type":"notLoaded"}),
+            json!({"type":"active","activeFlags":[]}),
+        ] {
+            handle_notification(
+                "thread/status/changed",
+                &json!({"status":status}),
+                &mut summary,
+                &mut active,
+                &mut error,
+                &mut completed,
+                &mut assistant_completed,
+                &mut emit,
+            )
+            .await
+            .unwrap();
+        }
+        handle_notification(
+            "item/started",
+            &json!({"item":{"type":"agentMessage","phase":"final_answer"}}),
+            &mut summary,
+            &mut active,
+            &mut error,
+            &mut completed,
+            &mut assistant_completed,
+            &mut emit,
+        )
+        .await
+        .unwrap();
+        let events = events.lock().unwrap();
+        assert!(matches!(
+            events[0],
+            CodexEvent::RuntimeState(RuntimeState::Waiting)
+        ));
+        assert!(matches!(
+            events[1],
+            CodexEvent::RuntimeState(RuntimeState::Paused)
+        ));
+        assert!(matches!(
+            events[2],
+            CodexEvent::RuntimeState(RuntimeState::Unknown)
+        ));
+        assert!(matches!(
+            events[3],
+            CodexEvent::RuntimeState(RuntimeState::Running)
+        ));
+        assert!(matches!(events[4], CodexEvent::FinalAnswerStarted));
+        assert!(!completed); // Cosmetic phase changes never close the native turn.
     }
 }

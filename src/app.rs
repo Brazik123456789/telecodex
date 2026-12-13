@@ -18,6 +18,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+mod activity;
 mod auth;
 mod forum;
 mod icons;
@@ -227,6 +228,7 @@ impl App {
             &config.startup_admin_ids,
             &session_defaults,
         )?;
+        activity::recover(&store, &telegram).await?;
         let codex = CodexRunner::new(config.codex.binary.clone())
             .with_shared_app_server(config.codex.shared_app_server);
         let service_user_id = config.startup_admin_ids.first().copied().unwrap_or(0);
@@ -316,6 +318,8 @@ impl App {
                                     chat_id: message.chat.id,
                                     thread_id: message.message_thread_id.unwrap_or(0),
                                 }).unwrap_or(SessionKey { chat_id: 0, thread_id: 0 });
+                                // A new accepted message can put the indicator above the latest anchor.
+                                self.shared.store.activity_dirty(key)?;
                                 let sender = dispatchers.entry(key).or_insert_with(|| {
                                     let (sender, mut receiver) = mpsc::unbounded_channel::<crate::telegram::Update>();
                                     let app = self.clone();
