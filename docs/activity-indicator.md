@@ -233,3 +233,36 @@ Phase рендерится повторно **после** local permit, неп�
 Поэтому queued Running не публикуется позднее как «работаю», если к permit
 runtime уже перешёл в Waiting/Paused/UNKNOWN. Очередной stop всё так же отменяет
 положительно pre-HTTP вызов, без retry после неопределённой отправки.
+
+
+### Bounded cleanup priority (fork Issue14 / BrazikAI60)
+
+Before cancelling an activity or waiting for its mutex, the owner registers a
+per-chat cleanup lease in the existing outbound limiter. Leases are FIFO within
+the chat and expire after the same **total six-second stop budget**. Until the
+first lease is released or expires, ordinary/cosmetic callers of that chat cannot
+consume its cleanup opportunity. Other chats remain eligible under the global
+limiter. Every admitted request still consumes the unchanged 40ms global and
+3500ms group (1000ms private) rate interval; priority does not create free slots
+or bypass Telegram rejection/backoff. The scheduling mutex protects only short
+in-memory decisions, never network IO. Waiters sleep on notify/deadline; dropping
+or cancelling a lease wakes them and leaves no permanent priority reservation.
+
+Only internal own-activity delete/static fallback use this class. Their single
+HTTP/receipt attempt shares the lease's remaining budget; an expired/foreign
+lease is positively NotDispatched. A possible write remains uncertain and is
+never retried. Known cleanup receipts remain available for startup reconciliation
+on failure. Initial/current-phase/callback guards are unchanged. Cosmetic
+reanchor deletion now uses the cancellable activity queue so a known pre-HTTP
+reanchor cannot monopolize the stop mutex; an uncertain delete never creates a
+replacement. Final publication and the original cleanup-failure fallback remain.
+
+The previous free-for-all acquire allowed another topic's outbound request to
+win the next group slot, with the following slot outside the six-second cleanup
+budget. This source scheduling gap is addressed here. The exact boundary of the
+older trace-free CI any-delete failures remains UNKNOWN; they are not relabelled
+as flaky or erased by a later passing run. BrazikAI60 captures bounded sanitized
+lifecycle diagnostics before assertions on every normal fixture run. Ordinary
+unit/loopback qualification covers FIFO/pacing, lease drop/cancellation/expiry,
+no HTTP before permit, queued reanchor stop, own receipts, failure/final and
+startup cleanup. This is offline qualification, not live Telegram acceptance.
