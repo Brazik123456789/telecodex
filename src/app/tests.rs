@@ -81,6 +81,7 @@ impl Drop for CodexHomeGuard {
 fn sample_config(db_path: PathBuf, default_cwd: PathBuf) -> Config {
     Config {
         telegram: crate::config::TelegramConfig {
+            trusted_broker: false,
             bot_token: Some("test-token".to_string()),
             bot_token_env: None,
             bot_token_file: None,

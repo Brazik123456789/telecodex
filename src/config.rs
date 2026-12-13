@@ -27,6 +27,9 @@ pub struct Config {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TelegramConfig {
+    /// Accept versioned material batches only from an explicitly trusted broker.
+    #[serde(default)]
+    pub trusted_broker: bool,
     pub bot_token: Option<String>,
     pub bot_token_env: Option<String>,
     pub bot_token_file: Option<PathBuf>,
@@ -126,6 +129,19 @@ impl Config {
     }
 
     fn validate(&mut self) -> Result<()> {
+        if self.telegram.trusted_broker {
+            let url = reqwest::Url::parse(&self.telegram.api_base)?;
+            if url.scheme() != "http"
+                || !matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "::1"))
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.path() != "/"
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                bail!("trusted_broker requires a loopback HTTP api_base");
+            }
+        }
         if !self.codex.default_cwd.is_absolute() {
             bail!("codex.default_cwd must be an absolute path");
         }
