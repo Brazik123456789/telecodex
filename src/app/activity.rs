@@ -1,7 +1,7 @@
 //! Cosmetic turn UI only: never starts, retries or resumes provider work.
 use super::*;
 use crate::config::{ActivityHost, ActivityProvider};
-use crate::telegram::ActivityOutboundError;
+use crate::telegram::{ActivityCleanupLease, ActivityOutboundError};
 
 const TICK: Duration = Duration::from_secs(4);
 const REANCHOR: Duration = Duration::from_secs(18);
@@ -35,6 +35,8 @@ pub(super) struct Activity {
 
 #[derive(Clone)]
 pub(super) struct ActivityHandle {
+    telegram: TelegramClient,
+    chat_id: i64,
     state: Arc<Mutex<Activity>>,
     phase: Arc<StdMutex<Phase>>,
     cancel: CancellationToken,
@@ -44,11 +46,13 @@ impl ActivityHandle {
         set_phase(&self.phase, phase);
     }
     pub(super) async fn stop(&self) {
+        // Priority exists before cancellation/mutex wait and expires with this stop.
+        let cleanup = self.telegram.begin_activity_cleanup(self.chat_id);
         // Cancel positively pre-HTTP waits before trying to acquire a tick's mutex.
         self.cancel.cancel();
         self.phase(Phase::Stopped);
         let _ = tokio::time::timeout(IO_DEADLINE, async {
-            self.state.lock().await.stop().await;
+            self.state.lock().await.stop_with_lease(&cleanup).await;
         })
         .await;
     }
@@ -74,6 +78,7 @@ impl Activity {
         turn_id: i64,
         turn_cancel: CancellationToken,
     ) -> (ActivityHandle, ActivityTask) {
+        let telegram = shared.telegram.clone();
         let cancel = turn_cancel.child_token();
         let phase = Arc::new(StdMutex::new(Phase::Preparing));
         let activity = Arc::new(Mutex::new(Self {
@@ -107,6 +112,8 @@ impl Activity {
         });
         (
             ActivityHandle {
+                telegram,
+                chat_id: key.chat_id,
                 state: activity,
                 phase,
                 cancel: cancel.clone(),
@@ -122,7 +129,16 @@ impl Activity {
         set_phase(&self.phase, phase);
     }
 
-    pub(super) async fn stop(&mut self) {
+    #[cfg(test)]
+    async fn stop(&mut self) {
+        let cleanup = self
+            .shared
+            .telegram
+            .begin_activity_cleanup(self.key.chat_id);
+        self.stop_with_lease(&cleanup).await;
+    }
+
+    async fn stop_with_lease(&mut self, lease: &ActivityCleanupLease) {
         if self.cleanup_started {
             return;
         }
@@ -135,7 +151,7 @@ impl Activity {
                 if matches!(
                     self.shared
                         .telegram
-                        .delete_message(self.key.chat_id, message)
+                        .delete_activity_cleanup(lease, message)
                         .await,
                     Ok(true)
                 ) {
@@ -144,11 +160,11 @@ impl Activity {
                     let _ = self
                         .shared
                         .telegram
-                        .edit_message_text(EditMessageText::html(
-                            self.key.chat_id,
+                        .edit_activity_cleanup(
+                            lease,
                             message,
                             text(&self.shared.config.telegram, Phase::Stopped, 0),
-                        ))
+                        )
                         .await;
                     false
                 }
@@ -176,7 +192,13 @@ impl Activity {
                 .unwrap_or(false)
         {
             let message = self.message.expect("checked receipt");
-            if !delete(&self.shared.telegram, self.key.chat_id, message).await {
+            if !matches!(
+                self.shared
+                    .telegram
+                    .delete_activity_anchor(self.key.chat_id, message, &self.cancel)
+                    .await,
+                Ok(true)
+            ) {
                 // No replacement after uncertain deletion; avoid duplicate anchors.
                 self.disabled = true;
                 return;
@@ -555,6 +577,8 @@ mod tests {
             .unwrap();
         let shared = a.shared.clone();
         let handle = ActivityHandle {
+            telegram: a.shared.telegram.clone(),
+            chat_id: a.key.chat_id,
             phase: a.phase.clone(),
             cancel: a.cancel.clone(),
             state: Arc::new(Mutex::new(a)),
@@ -591,6 +615,46 @@ mod tests {
         assert_eq!(calls.len(), 3); // getMe, normal preceding message, final: no activity write.
         assert_eq!(calls.last().unwrap().1["text"], "Useful final answer");
     }
+    #[tokio::test]
+    async fn stop_cancels_queued_reanchor_and_cleans_the_known_receipt_before_final() {
+        let (mut a, _dir, server) = fixture(vec![delivered(11), deleted(), delivered(12)]).await;
+        a.tick().await;
+        a.shared.store.activity_dirty(a.key).unwrap();
+        a.anchor_at = Instant::now() - REANCHOR;
+        let shared = a.shared.clone();
+        let handle = ActivityHandle {
+            telegram: a.shared.telegram.clone(),
+            chat_id: a.key.chat_id,
+            phase: a.phase.clone(),
+            cancel: a.cancel.clone(),
+            state: Arc::new(Mutex::new(a)),
+        };
+        let (ready, waiting) = tokio::sync::oneshot::channel();
+        let state = handle.state.clone();
+        let tick = tokio::spawn(async move {
+            let mut a = state.lock().await;
+            let _ = ready.send(());
+            a.tick().await;
+        });
+        waiting.await.unwrap();
+        let before = Instant::now();
+        handle.stop().await;
+        tick.await.unwrap();
+        assert!(before.elapsed() < IO_DEADLINE);
+        assert!(handle.state.lock().await.current_phase() == Phase::Stopped);
+        assert!(shared.store.activity_messages().unwrap().is_empty());
+        shared
+            .telegram
+            .send_message(SendMessage::html(1, Some(2), "Useful final answer".into()))
+            .await
+            .unwrap();
+        let calls = server.join().unwrap();
+        assert_eq!(calls.len(), 4); // getMe, original activity, own cleanup, final; no replacement.
+        assert!(calls[2].0.contains("/deleteMessage "));
+        assert_eq!(calls[2].1["message_id"], 11);
+        assert_eq!(calls[3].1["text"], "Useful final answer");
+    }
+
     #[tokio::test]
     async fn owner_stop_cancels_initial_start_before_handle_or_http() {
         let (a, _dir, server) = fixture(vec![delivered(11), delivered(12)]).await;
@@ -661,6 +725,8 @@ mod tests {
             .await
             .unwrap();
         let handle = ActivityHandle {
+            telegram: a.shared.telegram.clone(),
+            chat_id: a.key.chat_id,
             phase: a.phase.clone(),
             cancel: a.cancel.clone(),
             state: Arc::new(Mutex::new(a)),
