@@ -1975,7 +1975,9 @@ impl App {
     }
 
     async fn stop_session(&self, key: SessionKey) -> Result<bool> {
-        self.shared.store.revoke_question_sets(key)?;
+        if self.shared.config.telegram.questions_v2 {
+            self.shared.store.revoke_question_sets(key)?;
+        }
         self.shared.question_turn_changed.notify_waiters();
         let handle = self.workers.lock().await.get(&key).cloned();
         let Some(handle) = handle else {

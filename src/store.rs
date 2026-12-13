@@ -1347,6 +1347,8 @@ mod tests {
         store.set_session_codex_thread(key, "thread").unwrap();
         assert!(!store.question_scope_current(&set).unwrap());
         assert!(!store.question_late_state(&set).unwrap().0);
+        store.delete_session(key).unwrap();
+        assert!(store.question_set(&set.token).unwrap().is_none());
     }
 
     #[test]

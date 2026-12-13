@@ -20,6 +20,27 @@ class Questions(Journey):
         self.connections = []
         super().__init__(binary, mode)
         self.config.write_text(self.config.read_text().replace('[telegram]', '[telegram]\nquestions_v2=true'))
+        if mode=='v2_broker':
+            base=self.telegram.RequestHandlerClass
+            class Broker(base):
+                def do_POST(self):
+                    if self.path.endswith('/brazikaiQuestionCapabilities'):
+                        self.rfile.read(int(self.headers.get('Content-Length','0')))
+                        body=json.dumps({'ok':True,'result':{'protocol':'brazikai-question','schema':2,'outbound_receipts':True,'qualified_replies':True}}).encode()
+                        self.send_response(200);self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
+                    else:super().do_POST()
+            self.telegram.RequestHandlerClass=Broker
+            self.config.write_text(self.config.read_text().replace('[telegram]','[telegram]\ntrusted_broker=true'))
+
+    def admit(self,text=None,**kwargs):
+        # Publish one complete synthetic update under the same queue lock used by polling.
+        with self.lock:
+            update=super().admit(text,**kwargs)
+            if self.mode=='v2_broker' and kwargs.get('reply'):
+                origin=next(m[1]['brazikai_question'] for m in self.messages if m[0]['message_id']==kwargs['reply'])
+                self.updates[-1]['brazikai_question_reply']={'schema':2,'request_key':origin['request_key'],
+                    'question_id':origin['question_id'],'message_id':kwargs['reply'],'revision':1}
+            return update
 
     def controls(self, index, topic=7):
         with self.lock:
@@ -80,10 +101,10 @@ class Questions(Journey):
                     questions=[{'id':qid,'header':'Same header','question':'Same visible question <&> 🌿',
                         'options':[{'label':'Yes','description':'Synthetic choice'}]} for qid in ('first','second','third')]
                     send({'id':'request-three','method':'item/tool/requestUserInput','params':{
-                        'threadId':thread,'turnId':turn,'itemId':'three-items','isBlocking':self.mode=='v2_open','questions':questions}})
+                        'threadId':thread,'turnId':turn,'itemId':'three-items','isBlocking':self.mode in ('v2_open','v2_cancel'),'questions':questions}})
                     if self.mode=='v2_unresolved':
                         sock.sendall(b'\x88\x00');return
-                    if self.mode not in ('v2_open','v2_partial'):finish()
+                    if self.mode not in ('v2_open','v2_partial','v2_cancel'):finish()
                 elif number>=3:finish()
             elif method=='turn/steer':
                 send({'id':rid,'result':{'turnId':turn}})
@@ -105,9 +126,20 @@ def run(binary, mode):
         for _,payload in controls:
             assert payload['text'].startswith('<b>Вопрос от Codex</b>\n<i>Дайте ответ')
             assert '&lt;&amp;&gt;' in payload['text'] and '🌿' in payload['text']
-            assert 'brazikai_question' not in payload  # Direct Telegram has no private extension.
+            if mode=='v2_broker':
+                origin=payload['brazikai_question']
+                assert origin['schema']==2 and origin['revision']==1 and origin['question_count']==3
+                assert origin['owner_user_id']==100 and origin['native_thread_id']=='same-native-thread'
+                assert origin['native_request_id']=='request-three' and origin['item_id']=='three-items'
+            else:assert 'brazikai_question' not in payload  # Direct Telegram has no private extension.
         starts=lambda:[r for r in j.rpc if r.get('method')=='turn/start']
-        if mode=='v2_open':
+        if mode=='v2_cancel':
+            j.admit(callback=j.button(controls[0],':cancel'))
+            j.wait(lambda:j.row('SELECT status FROM turns')==[('cancelled',)])
+            held=j.admit('Cancelled reply',reply=controls[1][0]['message_id'])
+            j.wait(lambda:j.row('SELECT status FROM incoming_updates WHERE update_id=?',(held,))==[('handled',)])
+            assert len(starts())==1 and not j.answers
+        elif mode=='v2_open':
             wrong_owner=j.admit('Other owner',user=101,reply=controls[0][0]['message_id'])
             wrong_topic=j.admit('Other topic',topic=8,reply=controls[0][0]['message_id'])
             j.wait(lambda:all(j.row('SELECT status FROM incoming_updates WHERE update_id=?',(i,))==[('handled',)] for i in (wrong_owner,wrong_topic)))
@@ -118,12 +150,13 @@ def run(binary, mode):
             q1=j.admit('First text',reply=controls[0][0]['message_id'])
             j.wait(lambda:j.row('SELECT COUNT(*) FROM question_answer_receipts_v2')==[(2,)])
             assert not j.answers and len(starts())==1
-            q3=j.admit('Third text',reply=controls[2][0]['message_id'])
+            q3=j.admit('/stop is this literal answer',reply=controls[2][0]['message_id'])
             j.wait(lambda:len(j.answers)==1 and j.row('SELECT status FROM turns')==[('completed',)])
-            assert j.answers[0]['result']['answers']=={'first':{'answers':['First text']},'second':{'answers':['Yes']},'third':{'answers':['Third text']}}
+            assert j.answers[0]['result']['answers']=={'first':{'answers':['First text']},'second':{'answers':['Yes']},'third':{'answers':['/stop is this literal answer']}}
             assert j.row('SELECT update_id FROM question_answer_receipts_v2 ORDER BY update_id')==[(q2,),(q1,),(q3,)]
             assert j.row('SELECT status FROM incoming_updates WHERE update_id=?',(duplicate,))==[('handled',)]
             assert len(starts())==1
+            assert not [r for r in j.rpc if r.get('method')=='turn/interrupt']
         else:
             if mode=='v2_unresolved':
                 j.wait(lambda:j.row('SELECT status FROM turns')==[('failed',)])
@@ -153,6 +186,8 @@ def run(binary, mode):
                     assert 'Saved second' in starts()[1]['params']['input'][0]['text']
                 j.admit('Late following',reply=controls[next_index][0]['message_id'])
                 j.wait(lambda:len([r for r in j.rpc if r.get('method')=='turn/steer'])==1 and j.row('SELECT status FROM turns ORDER BY id')==[('completed',),('completed',)])
+                if mode=='v2_partial':
+                    j.wait(lambda:j.row('SELECT status FROM incoming_updates WHERE update_id=?',(saved,))==[('settled',)])
                 j.admit('Late third',reply=controls[2][0]['message_id'])
                 j.wait(lambda:len(starts())==3 and j.row('SELECT status FROM turns ORDER BY id')==[('completed',)]*3)
                 duplicate=j.admit('Late third',reply=controls[2][0]['message_id'])
@@ -166,5 +201,5 @@ def run(binary, mode):
 
 
 if __name__=='__main__':
-    for mode in sys.argv[2:] or ['v2_open','v2_late','v2_restart','v2_stop','v2_partial','v2_unresolved']:
+    for mode in sys.argv[2:] or ['v2_open','v2_late','v2_restart','v2_stop','v2_partial','v2_unresolved','v2_cancel','v2_broker']:
         run(str(pathlib.Path(sys.argv[1]).resolve()),mode)

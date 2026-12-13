@@ -106,16 +106,24 @@ async fn display(shared: &AppShared, set: &QuestionSet) -> Result<()> {
                     && message.message_thread_id.unwrap_or(0) == set.key.thread_id =>
             {
                 // A failed receipt commit leaves 'sending': hold, never blind resend.
-                shared
-                    .store
-                    .question_display_receipt(set, index, Some(message.message_id))?;
+                if let Err(error) =
+                    shared
+                        .store
+                        .question_display_receipt(set, index, Some(message.message_id))
+                {
+                    first_error.get_or_insert(error);
+                }
             }
             Ok(_) => {
-                shared.store.question_display_receipt(set, index, None)?;
+                if let Err(error) = shared.store.question_display_receipt(set, index, None) {
+                    first_error.get_or_insert(error);
+                }
                 first_error.get_or_insert(anyhow!("question delivery did not confirm its topic"));
             }
             Err(error) => {
-                shared.store.question_display_receipt(set, index, None)?;
+                if let Err(error) = shared.store.question_display_receipt(set, index, None) {
+                    first_error.get_or_insert(error);
+                }
                 first_error.get_or_insert(error);
             }
         }
@@ -346,6 +354,17 @@ async fn accept(
     value: String,
 ) -> Result<()> {
     let shared = &app.shared;
+    let stopping = {
+        let workers = app.workers.lock().await;
+        workers
+            .get(&set.key)
+            .and_then(|w| w.cancel.lock().expect("cancel mutex poisoned").clone())
+            .is_some_and(|c| c.is_cancelled())
+    };
+    if stopping {
+        notice(shared, message, "Работа остановлена. Ответ не передан.").await?;
+        return Ok(());
+    }
     if set.revoked || !shared.store.question_scope_current(&set)? {
         notice(
             shared,

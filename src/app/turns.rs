@@ -147,7 +147,22 @@ pub(super) async fn process_turn(
     }
 
     shared.question_turn_changed.notify_waiters();
-    let run_result =
+    let question_authorized = match &queued.question_origin {
+        Some(token) => shared.store.question_set(token)?.is_some_and(|origin| {
+            shared
+                .store
+                .question_late_state(&origin)
+                .is_ok_and(|state| state.0)
+        }),
+        None => true,
+    };
+    let run_result = if !question_authorized
+        || (queued.question_origin.is_some() && cancel.is_cancelled())
+    {
+        Err(anyhow!(
+            "codex turn cancelled: late question authorization changed"
+        ))
+    } else {
         shared
             .codex
             .run_turn(&session, &runtime_request, cancel.clone(), steer_rx, {
@@ -250,7 +265,8 @@ pub(super) async fn process_turn(
                     }
                 }
             })
-            .await;
+            .await
+    };
 
     shared
         .pending_questions
