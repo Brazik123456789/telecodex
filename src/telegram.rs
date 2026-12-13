@@ -12,6 +12,7 @@ use reqwest::multipart::{Form, Part};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::sync::Mutex;
 use tokio::time::sleep;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
 pub struct TelegramClient {
@@ -28,6 +29,29 @@ const TELEGRAM_UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 pub const TELEGRAM_GROUP_OUTBOUND_INTERVAL_MS: u64 = 3_500;
 pub const TELEGRAM_PRIVATE_OUTBOUND_INTERVAL_MS: u64 = 1_000;
 const TELEGRAM_GLOBAL_OUTBOUND_INTERVAL_MS: u64 = 40;
+
+pub(crate) const ACTIVITY_HTTP_DEADLINE: Duration = Duration::from_secs(6);
+const ACTIVITY_QUEUE_DEADLINE: Duration = Duration::from_secs(30);
+
+#[derive(Debug)]
+pub(crate) enum ActivityOutboundError {
+    /// No HTTP future was started, including a failed durable before-write callback.
+    NotDispatched(anyhow::Error),
+    /// An HTTP write was attempted: unknown unless an explicit rejection proves otherwise.
+    Dispatched(anyhow::Error),
+}
+
+#[derive(Clone, Copy)]
+struct ActivityRequestBudget {
+    queue: Duration,
+    http: Duration,
+}
+impl ActivityRequestBudget {
+    const DEFAULT: Self = Self {
+        queue: ACTIVITY_QUEUE_DEADLINE,
+        http: ACTIVITY_HTTP_DEADLINE,
+    };
+}
 
 impl TelegramClient {
     pub fn new(token: String, api_base: String) -> Self {
@@ -401,6 +425,87 @@ impl TelegramClient {
     {
         self.post_with_timeout(method, payload, TELEGRAM_REQUEST_TIMEOUT)
             .await
+    }
+
+    pub(crate) async fn send_activity_message(
+        &self,
+        request: SendMessage,
+        cancel: &CancellationToken,
+        before_write: impl FnOnce() -> Result<()>,
+    ) -> std::result::Result<Message, ActivityOutboundError> {
+        self.post_activity(
+            request.chat_id,
+            "sendMessage",
+            Some(&request),
+            cancel,
+            before_write,
+            ActivityRequestBudget::DEFAULT,
+        )
+        .await
+    }
+
+    pub(crate) async fn edit_activity_message(
+        &self,
+        request: EditMessageText,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<Message, ActivityOutboundError> {
+        self.post_activity(
+            request.chat_id,
+            "editMessageText",
+            Some(&request),
+            cancel,
+            || Ok(()),
+            ActivityRequestBudget::DEFAULT,
+        )
+        .await
+    }
+
+    async fn post_activity<T, R>(
+        &self,
+        chat_id: i64,
+        method: &str,
+        payload: Option<&T>,
+        cancel: &CancellationToken,
+        before_write: impl FnOnce() -> Result<()>,
+        budget: ActivityRequestBudget,
+    ) -> std::result::Result<R, ActivityOutboundError>
+    where
+        T: Serialize + ?Sized,
+        R: DeserializeOwned,
+    {
+        // Waiting for our existing local limiter is positively before any HTTP write.
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ActivityOutboundError::NotDispatched(anyhow::anyhow!("activity cancelled before dispatch"))),
+            ready = tokio::time::timeout(budget.queue, self.outbound.wait(chat_id)) => {
+                if ready.is_err() { return Err(ActivityOutboundError::NotDispatched(anyhow::anyhow!("activity local queue deadline exceeded"))); }
+            }
+        }
+        if cancel.is_cancelled() {
+            return Err(ActivityOutboundError::NotDispatched(anyhow::anyhow!(
+                "activity cancelled before dispatch"
+            )));
+        }
+        before_write().map_err(ActivityOutboundError::NotDispatched)?;
+        if cancel.is_cancelled() {
+            return Err(ActivityOutboundError::NotDispatched(anyhow::anyhow!(
+                "activity cancelled before HTTP"
+            )));
+        }
+        // Do not cancel or replay a request after this boundary. Receipt/transport errors are uncertain.
+        let result = match tokio::time::timeout(
+            budget.http,
+            self.post_with_timeout(method, payload, budget.http),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(anyhow::anyhow!("activity HTTP/receipt deadline exceeded")),
+        };
+        if let Err(error) = &result {
+            self.outbound.note_retry_after(chat_id, error).await;
+        }
+        result.map_err(ActivityOutboundError::Dispatched)
     }
 
     async fn post_outbound<T, R>(
@@ -1435,5 +1540,133 @@ mod broker_batch_tests {
                 .validate_broker_batch(true)
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod activity_outbound_tests {
+    use super::*;
+    fn activity_reply(id: i64) -> (u16, serde_json::Value) {
+        (
+            200,
+            serde_json::json!({"ok":true,"result":{"message_id":id,"chat":{"id":-11,"type":"supergroup"},"message_thread_id":7}}),
+        )
+    }
+
+    #[tokio::test]
+    async fn activity_waits_for_normal_local_slot_before_starting_http_budget() {
+        let (api, server) =
+            crate::telegram::tests::serve_api(vec![activity_reply(11), activity_reply(12)]);
+        let client = TelegramClient::new("synthetic".into(), api);
+        client
+            .send_message(SendMessage::html(
+                -11,
+                Some(7),
+                "preceding normal message".to_string(),
+            ))
+            .await
+            .unwrap();
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let result: Message = client
+            .post_activity(
+                -11,
+                "sendMessage",
+                Some(&SendMessage::html(-11, Some(7), "activity".to_string())),
+                &CancellationToken::new(),
+                || {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                },
+                ActivityRequestBudget {
+                    queue: Duration::from_secs(5),
+                    http: Duration::from_secs(2),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.message_id, 12);
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn activity_queue_timeout_cancel_and_callback_failure_never_start_http() {
+        let (api, server) = crate::telegram::tests::serve_api(vec![activity_reply(11)]);
+        let client = TelegramClient::new("synthetic".into(), api);
+        client
+            .send_message(SendMessage::html(
+                -11,
+                Some(7),
+                "preceding normal message".to_string(),
+            ))
+            .await
+            .unwrap();
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let cancel = CancellationToken::new();
+        for cancelled in [false, true] {
+            if cancelled {
+                cancel.cancel();
+            }
+            let result: std::result::Result<Message, _> = client
+                .post_activity(
+                    -11,
+                    "sendMessage",
+                    Some(&SendMessage::html(
+                        -11,
+                        Some(7),
+                        "must not send".to_string(),
+                    )),
+                    &cancel,
+                    || {
+                        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok(())
+                    },
+                    ActivityRequestBudget {
+                        queue: Duration::ZERO,
+                        http: Duration::from_secs(2),
+                    },
+                )
+                .await;
+            assert!(matches!(
+                result,
+                Err(ActivityOutboundError::NotDispatched(_))
+            ));
+        }
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let result: std::result::Result<Message, _> = client
+            .send_activity_message(
+                SendMessage::html(-11, Some(7), "callback rejected".to_string()),
+                &CancellationToken::new(),
+                || Err(anyhow::anyhow!("durable intent unavailable")),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(ActivityOutboundError::NotDispatched(_))
+        ));
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn activity_error_after_before_write_is_dispatched_and_not_retried() {
+        let (api, server) = crate::telegram::tests::serve_api(vec![(
+            502,
+            serde_json::json!({"ok":false,"description":"synthetic uncertain transport"}),
+        )]);
+        let client = TelegramClient::new("synthetic".into(), api);
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let result = client
+            .send_activity_message(
+                SendMessage::html(-11, Some(7), "activity".to_string()),
+                &CancellationToken::new(),
+                || {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+            .await;
+        assert!(matches!(result, Err(ActivityOutboundError::Dispatched(_))));
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(server.join().unwrap().len(), 1);
     }
 }

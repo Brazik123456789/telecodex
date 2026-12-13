@@ -1,10 +1,11 @@
 //! Cosmetic turn UI only: never starts, retries or resumes provider work.
 use super::*;
 use crate::config::{ActivityHost, ActivityProvider};
+use crate::telegram::ActivityOutboundError;
 
 const TICK: Duration = Duration::from_secs(4);
 const REANCHOR: Duration = Duration::from_secs(18);
-const IO_DEADLINE: Duration = Duration::from_secs(6);
+const IO_DEADLINE: Duration = crate::telegram::ACTIVITY_HTTP_DEADLINE;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Phase {
@@ -22,12 +23,41 @@ pub(super) struct Activity {
     key: SessionKey,
     turn_id: i64,
     message: Option<i64>,
-    phase: Phase,
+    phase: Arc<StdMutex<Phase>>,
+    cancel: CancellationToken,
+    cleanup_started: bool,
     frame: usize,
     last_text: String,
     anchor_at: Instant,
     backoff: Option<Instant>,
     disabled: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct ActivityHandle {
+    state: Arc<Mutex<Activity>>,
+    phase: Arc<StdMutex<Phase>>,
+    cancel: CancellationToken,
+}
+impl ActivityHandle {
+    pub(super) fn phase(&self, phase: Phase) {
+        set_phase(&self.phase, phase);
+    }
+    pub(super) async fn stop(&self) {
+        // Cancel positively pre-HTTP waits before trying to acquire a tick's mutex.
+        self.cancel.cancel();
+        self.phase(Phase::Stopped);
+        let _ = tokio::time::timeout(IO_DEADLINE, async {
+            self.state.lock().await.stop().await;
+        })
+        .await;
+    }
+}
+fn set_phase(state: &StdMutex<Phase>, phase: Phase) {
+    let mut current = state.lock().expect("activity phase mutex poisoned");
+    if *current != Phase::Stopped {
+        *current = phase;
+    }
 }
 
 pub(super) struct ActivityTask(CancellationToken);
@@ -42,13 +72,18 @@ impl Activity {
         shared: Arc<AppShared>,
         key: SessionKey,
         turn_id: i64,
-    ) -> (Arc<Mutex<Self>>, ActivityTask) {
+        turn_cancel: CancellationToken,
+    ) -> (ActivityHandle, ActivityTask) {
+        let cancel = turn_cancel.child_token();
+        let phase = Arc::new(StdMutex::new(Phase::Preparing));
         let activity = Arc::new(Mutex::new(Self {
             shared,
             key,
             turn_id,
             message: None,
-            phase: Phase::Preparing,
+            phase: phase.clone(),
+            cancel: cancel.clone(),
+            cleanup_started: false,
             frame: 0,
             last_text: String::new(),
             anchor_at: Instant::now(),
@@ -56,7 +91,6 @@ impl Activity {
             disabled: false,
         }));
         activity.lock().await.tick().await;
-        let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
         let state = activity.clone();
         tokio::spawn(async move {
@@ -65,26 +99,36 @@ impl Activity {
                     _ = task_cancel.cancelled() => break,
                     _ = sleep(TICK) => {
                         let mut activity = state.lock().await;
-                        if activity.phase == Phase::Stopped { break; }
+                        if activity.current_phase() == Phase::Stopped { break; }
                         activity.tick().await;
                     }
                 }
             }
         });
-        (activity, ActivityTask(cancel))
+        (
+            ActivityHandle {
+                state: activity,
+                phase,
+                cancel: cancel.clone(),
+            },
+            ActivityTask(cancel),
+        )
     }
 
+    fn current_phase(&self) -> Phase {
+        *self.phase.lock().expect("activity phase mutex poisoned")
+    }
     pub(super) fn phase(&mut self, phase: Phase) {
-        if self.phase != Phase::Stopped {
-            self.phase = phase;
-        }
+        set_phase(&self.phase, phase);
     }
 
     pub(super) async fn stop(&mut self) {
-        if self.phase == Phase::Stopped {
+        if self.cleanup_started {
             return;
         }
-        self.phase = Phase::Stopped;
+        self.cleanup_started = true;
+        self.cancel.cancel();
+        self.phase(Phase::Stopped);
         // Cleanup is cosmetic. Keep the durable receipt on failure for startup recovery.
         if let Some(message) = self.message {
             let cleanup = async {
@@ -118,7 +162,7 @@ impl Activity {
 
     async fn tick(&mut self) {
         if self.disabled
-            || self.phase == Phase::Stopped
+            || self.current_phase() == Phase::Stopped
             || self.backoff.is_some_and(|t| t > Instant::now())
         {
             return;
@@ -139,45 +183,42 @@ impl Activity {
             }
             self.message = None;
         }
-        let text = text(&self.shared.config.telegram, self.phase, self.frame);
+        let text = text(
+            &self.shared.config.telegram,
+            self.current_phase(),
+            self.frame,
+        );
         self.frame = (self.frame + 1) % 3;
         if self.message.is_some() && self.last_text == text {
             return;
         }
         let result = if let Some(message) = self.message {
-            tokio::time::timeout(
-                IO_DEADLINE,
-                self.shared
-                    .telegram
-                    .edit_message_text(EditMessageText::html(
-                        self.key.chat_id,
-                        message,
-                        text.clone(),
-                    )),
-            )
-            .await
+            self.shared
+                .telegram
+                .edit_activity_message(
+                    EditMessageText::html(self.key.chat_id, message, text.clone()),
+                    &self.cancel,
+                )
+                .await
         } else {
-            if self
-                .shared
-                .store
-                .activity_intent(self.turn_id, self.key)
-                .is_err()
-            {
-                self.disabled = true;
-                return;
-            }
-            tokio::time::timeout(
-                IO_DEADLINE,
-                self.shared.telegram.send_message(SendMessage::html(
-                    self.key.chat_id,
-                    Some(self.key.thread_id).filter(|id| *id != 0),
-                    text.clone(),
-                )),
-            )
-            .await
+            let shared = self.shared.clone();
+            let turn_id = self.turn_id;
+            let key = self.key;
+            self.shared
+                .telegram
+                .send_activity_message(
+                    SendMessage::html(
+                        key.chat_id,
+                        Some(key.thread_id).filter(|id| *id != 0),
+                        text.clone(),
+                    ),
+                    &self.cancel,
+                    move || shared.store.activity_intent(turn_id, key),
+                )
+                .await
         };
         match result {
-            Ok(Ok(message)) => {
+            Ok(message) => {
                 if message.message_id <= 0
                     || message.chat.id != self.key.chat_id
                     || message.message_thread_id.unwrap_or(0) != self.key.thread_id
@@ -199,10 +240,12 @@ impl Activity {
                 }
                 self.last_text = text;
             }
-            Ok(Err(error)) if super::support::is_message_not_modified(&error) => {
+            Err(ActivityOutboundError::Dispatched(error))
+                if super::support::is_message_not_modified(&error) =>
+            {
                 self.last_text = text;
             }
-            Ok(Err(error)) => {
+            Err(ActivityOutboundError::Dispatched(error)) => {
                 if let Some(seconds) = super::support::telegram_retry_after(&error) {
                     self.backoff = Some(
                         Instant::now() + Duration::from_secs(seconds.saturating_add(1).min(3600)),
@@ -212,7 +255,11 @@ impl Activity {
                     self.disabled = true;
                 }
             }
-            Err(_) => {
+            Err(ActivityOutboundError::NotDispatched(error)) => {
+                tracing::debug!("activity not dispatched: {error:#}");
+                if self.message.is_none() {
+                    let _ = self.shared.store.activity_clear(self.turn_id);
+                }
                 self.disabled = true;
             }
         }
@@ -326,7 +373,9 @@ mod tests {
                 },
                 turn_id: 71,
                 message: None,
-                phase: Phase::Running,
+                phase: Arc::new(StdMutex::new(Phase::Running)),
+                cancel: CancellationToken::new(),
+                cleanup_started: false,
                 frame: 0,
                 last_text: String::new(),
                 anchor_at: Instant::now(),
@@ -474,11 +523,116 @@ mod tests {
         a.tick().await;
         a.stop().await;
         a.tick().await;
-        assert!(a.phase == Phase::Stopped);
+        assert!(a.current_phase() == Phase::Stopped);
         assert_eq!(
             a.shared.store.activity_messages().unwrap(),
             vec![(71, 1, Some(11))]
         );
         assert_eq!(server.join().unwrap().len(), 4);
+    }
+    #[tokio::test]
+    async fn stop_cancels_queued_tick_before_intent_and_preserves_final() {
+        let (a, _dir, server) = fixture(vec![delivered(11), delivered(12)]).await;
+        a.shared
+            .telegram
+            .send_message(SendMessage::html(
+                1,
+                Some(2),
+                "preceding normal message".to_string(),
+            ))
+            .await
+            .unwrap();
+        let shared = a.shared.clone();
+        let handle = ActivityHandle {
+            phase: a.phase.clone(),
+            cancel: a.cancel.clone(),
+            state: Arc::new(Mutex::new(a)),
+        };
+        // Use the same handle state/cancellation as production. The clock is paused only
+        // while no HTTP is expected, after the ordinary first response was received.
+        tokio::time::pause();
+        let (ready, waiting) = tokio::sync::oneshot::channel();
+        let state = handle.state.clone();
+        let tick = tokio::spawn(async move {
+            let mut a = state.lock().await;
+            let _ = ready.send(());
+            a.tick().await;
+        });
+        waiting.await.unwrap();
+        handle.phase(Phase::Waiting); // Does not wait behind queued network IO.
+        let before = tokio::time::Instant::now();
+        handle.stop().await;
+        tick.await.unwrap();
+        assert!(before.elapsed() < IO_DEADLINE);
+        assert!(handle.state.lock().await.current_phase() == Phase::Stopped);
+        assert!(shared.store.activity_messages().unwrap().is_empty());
+        tokio::time::resume();
+        shared
+            .telegram
+            .send_message(SendMessage::html(
+                1,
+                Some(2),
+                "Useful final answer".to_string(),
+            ))
+            .await
+            .unwrap();
+        let calls = server.join().unwrap();
+        assert_eq!(calls.len(), 3); // getMe, normal preceding message, final: no activity write.
+        assert_eq!(calls.last().unwrap().1["text"], "Useful final answer");
+    }
+    #[tokio::test]
+    async fn owner_stop_cancels_initial_start_before_handle_or_http() {
+        let (a, _dir, server) = fixture(vec![delivered(11), delivered(12)]).await;
+        let shared = a.shared.clone();
+        shared
+            .telegram
+            .send_message(SendMessage::html(
+                1,
+                Some(2),
+                "preceding normal message".into(),
+            ))
+            .await
+            .unwrap();
+        let owner_stop = CancellationToken::new();
+        let child_stop = owner_stop.clone();
+        let child_shared = shared.clone();
+        let (ready, waiting) = tokio::sync::oneshot::channel();
+        tokio::time::pause();
+        let initial = tokio::spawn(async move {
+            let _ = ready.send(());
+            Activity::start(
+                child_shared,
+                SessionKey {
+                    chat_id: 1,
+                    thread_id: 2,
+                },
+                71,
+                child_stop,
+            )
+            .await
+        });
+        waiting.await.unwrap();
+        let before = tokio::time::Instant::now();
+        owner_stop.cancel();
+        let (activity, _task) = initial.await.unwrap();
+        assert!(before.elapsed() < IO_DEADLINE);
+        assert!(shared.store.activity_messages().unwrap().is_empty());
+        activity.stop().await;
+        tokio::time::resume();
+        shared
+            .telegram
+            .send_message(SendMessage::html(
+                1,
+                Some(2),
+                "Cancelled before provider start".into(),
+            ))
+            .await
+            .unwrap();
+        let calls = server.join().unwrap();
+        assert_eq!(calls.len(), 3); // No activity send/intent before returning the handle.
+        assert_eq!(
+            calls.last().unwrap().1["text"],
+            "Cancelled before provider start"
+        );
     }
 }
