@@ -58,6 +58,7 @@ pub enum CodexEvent {
     AssistantText(String),
     CommentaryCompleted(String),
     FinalAnswerCompleted(String),
+    FinalAnswerStarted,
     ThreadStarted(String),
     ApprovalRequest(CodexApprovalRequest),
     UserInputRequest {
@@ -865,6 +866,9 @@ where
                 if item.get("type").and_then(Value::as_str) == Some("agentMessage") {
                     summary.assistant_text.clear();
                     *assistant_message_completed = false;
+                    if item.get("phase").and_then(Value::as_str) == Some("final_answer") {
+                        let _ = on_event(CodexEvent::FinalAnswerStarted).await?;
+                    }
                 }
                 if item.get("type").and_then(Value::as_str) == Some("commandExecution") {
                     let command = item
@@ -1015,7 +1019,7 @@ where
     loop {
         tokio::select! {
           _=cancel.cancelled()=>{terminate_child(&mut child).await; let _=stderr_task.await; bail!("codex turn cancelled");}
-          next_line=stdout_lines.next_line()=>{match next_line.context("reading codex stdout failed")?{Some(line)=>{if let Some(event)=parse_exec_event(&line)?{match &event{CodexEvent::ThreadStarted(thread_id)=>summary.codex_thread_id=Some(thread_id.clone()),CodexEvent::AssistantText(text)|CodexEvent::CommentaryCompleted(text)|CodexEvent::FinalAnswerCompleted(text)=>summary.assistant_text=text.clone(),CodexEvent::Progress(_)|CodexEvent::ApprovalRequest(_)|CodexEvent::UserInputRequest { .. }|CodexEvent::UserInputClosed(_)|CodexEvent::UserInputAnswered(_)=>{}} let _ = on_event(event).await?;}},None=>break,}}
+          next_line=stdout_lines.next_line()=>{match next_line.context("reading codex stdout failed")?{Some(line)=>{if let Some(event)=parse_exec_event(&line)?{match &event{CodexEvent::ThreadStarted(thread_id)=>summary.codex_thread_id=Some(thread_id.clone()),CodexEvent::AssistantText(text)|CodexEvent::CommentaryCompleted(text)|CodexEvent::FinalAnswerCompleted(text)=>summary.assistant_text=text.clone(),CodexEvent::FinalAnswerStarted|CodexEvent::Progress(_)|CodexEvent::ApprovalRequest(_)|CodexEvent::UserInputRequest { .. }|CodexEvent::UserInputClosed(_)|CodexEvent::UserInputAnswered(_)=>{}} let _ = on_event(event).await?;}},None=>break,}}
         }
     }
     let status = child.wait().await.context("waiting for codex failed")?;

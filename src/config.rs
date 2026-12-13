@@ -27,6 +27,13 @@ pub struct Config {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TelegramConfig {
+    /// Opt-in for a separately qualified transport with scoped deletion support.
+    #[serde(default)]
+    pub activity_indicator: bool,
+    #[serde(default)]
+    pub activity_provider: ActivityProvider,
+    #[serde(default)]
+    pub activity_host: ActivityHost,
     /// Accept versioned material batches only from an explicitly trusted broker.
     #[serde(default)]
     pub trusted_broker: bool,
@@ -51,6 +58,23 @@ pub struct TelegramConfig {
     pub stale_topic_action: StaleTopicAction,
     #[serde(default)]
     pub completion_notify_usernames: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ActivityProvider {
+    #[default]
+    Codex,
+    Chatgpt,
+    Claude,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ActivityHost {
+    #[default]
+    Local,
+    Server,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]

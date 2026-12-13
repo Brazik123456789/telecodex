@@ -135,6 +135,23 @@ impl TelegramClient {
         .await
     }
 
+    pub async fn delete_message(&self, chat_id: i64, message_id: i64) -> Result<bool> {
+        #[derive(Serialize)]
+        struct Payload {
+            chat_id: i64,
+            message_id: i64,
+        }
+        self.post_outbound(
+            chat_id,
+            "deleteMessage",
+            Some(&Payload {
+                chat_id,
+                message_id,
+            }),
+        )
+        .await
+    }
+
     pub async fn edit_message_text(&self, request: EditMessageText) -> Result<Message> {
         let chat_id = request.chat_id;
         self.post_outbound(chat_id, "editMessageText", Some(&request))

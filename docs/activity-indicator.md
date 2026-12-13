@@ -154,3 +154,45 @@ workers show uncertainty, never fabricated progress. This deadline is a maximum
 wait, not a scheduled wakeup. Native activity and external update work are shown
 as separate lines. No receipt means no inferred external task. Existing quiet
 grace, card relocation and completion cleanup still apply.
+
+## Встроенный индикатор turn (BrazikAI Issue37 / fork Issue7)
+
+Новый opt-in `[telegram] activity_indicator = true` использует существующие
+Runner/Store/turn callbacks; отдельный observer, proxy или Telegram poller не нужен.
+Не запускайте старый optional observer одновременно с этим режимом.
+
+Сразу появляется отдельное временное сообщение `🖥 Codex · этот хост · подготовка
+материалов`; реальная транскрипция имеет отдельный статичный статус. После запуска
+native turn точки `работаю.` / `работаю..` / `работаю...` меняются раз в 4 секунды
+(не чаще 15 правок в минуту; общий per-chat/global limiter дополнительно ограничивает
+вызовы). Это поддерживаемый текстовый spinner, а не плавная клиентская GIF-анимация.
+Новые media/Premium/custom emoji зависимости не нужны. `sendMessageDraft` не выбран:
+его Thinking UI ограничен private chat, не даёт общего для групп durable ID и
+подтверждённого немедленного удаления. Answer draft и activity не конкурируют.
+
+`activity_provider = "codex" | "chatgpt" | "claude"` и
+`activity_host = "local" | "server"` — metadata квалифицированного runtime adapter.
+По умолчанию Codex/local. Это подписи, не реализация новых providers: BrazikAI launcher
+по-прежнему допускает только квалифицированный Codex. Cloud target не принимается.
+Ожидание question/approval статично и не означает работу модели. Очередь/held batch,
+пауза и активная долговременная цель сами по себе не запускают spinner; он принадлежит
+конкретному foreground turn. Неизвестный исход не возобновляет turn.
+
+После commentary или принятого сообщения scope помечается dirty. Не чаще одного раза
+в 18 секунд старый известный anchor удаляется и новый создаётся внизу; чужие сообщения
+не удаляются. Абсолютное always-last положение Telegram не гарантирует. Completed
+commentary остаётся самостоятельным сообщением. Если native сообщает final phase
+в item/started, activity удаляется до первого final delta. При неизвестной фазе
+дельты буферизуются до completed item; completed commentary публикуется целиком,
+подтверждённый final — после cleanup. Error/cancel/finish также останавливают timer.
+Режим без activity сохраняет прежний streaming/draft контракт.
+
+IDs и send intent хранятся в `activity_messages` с turn/chat/topic scope. UI cleanup
+использует только собственный receipt; broker дополнительно проверяет worker и topic.
+Startup удаляет известные остатки или заменяет их статичным UNKNOWN; никакого replay
+provider. Неизвестный send без ID нельзя гарантированно удалить: автоматической
+повторной отправки нет, сохраняются ограничения underlying unknown fencing. Cleanup
+bounded (6 секунд на операцию); отказ удаления не подавляет final. Неудачный известный
+cleanup receipt остаётся для следующего startup. После отказа transport spinner не
+обновляется; уже доставленная последняя рамка статична. Это best-effort deletion,
+не обещание удаления при недоступном Telegram.
