@@ -27,6 +27,9 @@ pub struct Config {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TelegramConfig {
+    /// Opt-in durable per-question messages and known-complete late answers.
+    #[serde(default)]
+    pub questions_v2: bool,
     /// Opt-in for a separately qualified transport with scoped deletion support.
     #[serde(default)]
     pub activity_indicator: bool,

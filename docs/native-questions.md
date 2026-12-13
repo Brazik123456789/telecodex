@@ -106,3 +106,12 @@ Contract baseline: native Codex `rust-v0.160.0`, generated
 [official App Server documentation](https://learn.chatgpt.com/docs/app-server).
 Owning change: [Telecodex #10](https://github.com/AlterMundi/telecodex/issues/10),
 parent [Matrix #262](https://github.com/AlterMundi/daimon-matrix/issues/262).
+
+## Maintained-fork opt-in lifecycle candidate
+
+Fork Issue 9 adds [question protocol v2](native-questions-v2.md): all questions
+visible as separate canonical messages, durable answer identities, and explicit
+known-complete late continuation in the same native thread. It is disabled by
+default; the historical sequential/expired-reply behavior above still describes
+legacy mode. Candidate source/compiled fixture evidence and acceptance belong to
+the owning PR, not the historical upstream live-deployment claims on this page.

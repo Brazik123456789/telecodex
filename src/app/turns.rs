@@ -16,6 +16,15 @@ pub(super) async fn process_turn(
         queued.request.from_user_id,
         &shared.session_defaults,
     )?;
+    if let Some(token) = &queued.question_origin {
+        let origin = shared
+            .store
+            .question_set(token)?
+            .context("late question origin missing")?;
+        if !shared.store.question_late_state(&origin)?.0 {
+            bail!("late question dispatch held: binding, stop or uncertainty");
+        }
+    }
     let session = resolve_session_codex_binding_from_history(&shared, session)?;
     shared.store.set_session_busy(session.key, true)?;
     let turn_id = shared
@@ -23,6 +32,9 @@ pub(super) async fn process_turn(
         .record_turn_started(session.id, &queued.request)?;
     if let Some(update_id) = queued.update_id {
         shared.store.link_update_turn(update_id, turn_id)?;
+        if queued.question_origin.is_some() {
+            shared.store.link_saved_question_answers(update_id)?;
+        }
     }
     let turn_workspace = prepare_turn_workspace(&session, turn_id)?;
 
@@ -135,6 +147,16 @@ pub(super) async fn process_turn(
         });
     }
 
+    shared.question_turn_changed.notify_waiters();
+    let question_authorized = match &queued.question_origin {
+        Some(token) => shared.store.question_set(token)?.is_some_and(|origin| {
+            shared
+                .store
+                .question_late_state(&origin)
+                .is_ok_and(|state| state.0)
+        }),
+        None => true,
+    };
     let run =
         shared
             .codex
@@ -219,6 +241,7 @@ pub(super) async fn process_turn(
                             CodexEvent::UserInputClosed(id) => {
                                 sink.lock().await.activity_answered(&id).await;
                                 shared.store.resolve_question_answers(turn_id, &id, false)?;
+                                shared.pending_questions_v2.lock().await.retain(|_,p|p.turn!=turn_id || p.request_id!=id);
                                 shared.pending_questions.lock().await.retain(|_, p| {
                                     p.local_turn_id != turn_id || p.request_id != id
                                 });
@@ -237,9 +260,14 @@ pub(super) async fn process_turn(
                     }
                 }
             });
-    // Building an async future performs no provider IO. A stop during initial
-    // activity queueing must settle through normal cleanup without polling it.
-    let run_result = if cancel.is_cancelled() {
+    // Building an async future performs no provider IO. Preserve the current
+    // question authorization and cancellation gates before polling it.
+    let run_result = if !question_authorized {
+        drop(run);
+        Err(anyhow!(
+            "codex turn cancelled: late question authorization changed"
+        ))
+    } else if cancel.is_cancelled() {
         drop(run);
         Err(anyhow!("codex turn cancelled"))
     } else {
@@ -252,6 +280,11 @@ pub(super) async fn process_turn(
         .await
         .retain(|_, p| p.local_turn_id != turn_id);
 
+    shared
+        .pending_questions_v2
+        .lock()
+        .await
+        .retain(|_, p| p.turn != turn_id);
     *steer_slot.lock().expect("steer mutex poisoned") = None;
     *cancel_slot.lock().expect("cancel mutex poisoned") = None;
     cancel.cancel();
@@ -302,6 +335,7 @@ pub(super) async fn process_turn(
     }
     .await;
 
+    shared.question_turn_changed.notify_waiters();
     finish_turn_cleanup(
         &queued.request.attachments,
         &turn_workspace.root,

@@ -1,3 +1,4 @@
+pub mod questions;
 use std::{
     io,
     path::{Path, PathBuf},
@@ -63,6 +64,7 @@ impl Store {
             instance_id,
         };
         store.init_schema()?;
+        store.init_question_schema()?;
         let stale_cutoff = stale_instance_cutoff();
         store.claim_instance_lock(&stale_cutoff)?;
         // A restart does not authorize replaying a partially dispatched turn.
@@ -577,7 +579,7 @@ impl Store {
     pub fn set_session_codex_thread(&self, key: SessionKey, codex_thread_id: &str) -> Result<()> {
         self.update_session_field(
             key,
-            "UPDATE sessions SET codex_thread_id = ?3, force_fresh_thread = 0, updated_at = ?4 WHERE chat_id = ?1 AND thread_id = ?2",
+            "UPDATE sessions SET question_epoch=question_epoch+CASE WHEN codex_thread_id IS NOT ?3 THEN 1 ELSE 0 END, codex_thread_id = ?3, force_fresh_thread = 0, updated_at = ?4 WHERE chat_id = ?1 AND thread_id = ?2",
             params![key.chat_id, key.thread_id, codex_thread_id, now_string()],
         )
     }
@@ -624,7 +626,7 @@ impl Store {
         self.update_session_field(
             key,
             "UPDATE sessions
-             SET session_title = ?3,
+             SET question_epoch=question_epoch+1, session_title = ?3,
                  codex_thread_id = ?4,
                  force_fresh_thread = ?5,
                  cwd = ?6,
@@ -664,7 +666,7 @@ impl Store {
         self.update_session_field(
             key,
             "UPDATE sessions
-             SET codex_thread_id = NULL, force_fresh_thread = 1, busy = 0, last_assistant_text = NULL, updated_at = ?3
+             SET question_epoch=question_epoch+1, codex_thread_id = NULL, force_fresh_thread = 1, busy = 0, last_assistant_text = NULL, updated_at = ?3
              WHERE chat_id = ?1 AND thread_id = ?2",
             params![key.chat_id, key.thread_id, now_string()],
         )
@@ -673,7 +675,7 @@ impl Store {
     pub fn set_session_cwd(&self, key: SessionKey, cwd: &Path) -> Result<()> {
         self.update_session_field(
             key,
-            "UPDATE sessions SET cwd = ?3, updated_at = ?4 WHERE chat_id = ?1 AND thread_id = ?2",
+            "UPDATE sessions SET question_epoch=question_epoch+1, cwd = ?3, updated_at = ?4 WHERE chat_id = ?1 AND thread_id = ?2",
             params![
                 key.chat_id,
                 key.thread_id,
@@ -1278,6 +1280,75 @@ mod tests {
             }
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn question_v2_receipts_revisions_and_binding_are_durable() {
+        use crate::store::questions::QuestionSet;
+        let tmp = NamedTempFile::new().unwrap();
+        let key = SessionKey::new(100, Some(7));
+        let store = Store::open(tmp.path(), &[100], &defaults()).unwrap();
+        let session = store.ensure_session(key, 100, &defaults()).unwrap();
+        store.set_session_codex_thread(key, "thread").unwrap();
+        let turn = store
+            .record_turn_started(
+                session.id,
+                &TurnRequest {
+                    session_key: key,
+                    from_user_id: 100,
+                    prompt: "question".into(),
+                    runtime_instructions: None,
+                    attachments: Vec::new(),
+                    review_mode: None,
+                    override_search_mode: None,
+                },
+            )
+            .unwrap();
+        let set=QuestionSet {token:"durable-question".into(),key,owner:100,local_turn:turn,request_id:crate::user_input::NativeRequestId::Number(17),revoked:false,items:Vec::new(),
+            request:serde_json::from_value(serde_json::json!({"threadId":"thread","turnId":"native-turn","itemId":"item","isBlocking":true,
+                "questions":[{"id":"one","header":"One","question":"Choose","options":null}]})).unwrap()};
+        store.create_question_set(&set).unwrap();
+        let set = store.question_set(&set.token).unwrap().unwrap();
+        assert!(store.claim_question_display(&set.token, 0).unwrap());
+        store.question_display_receipt(&set, 0, Some(500)).unwrap();
+        assert!(!store.claim_question_display(&set.token, 0).unwrap());
+        assert_eq!(
+            store.question_for_message(key, 500).unwrap(),
+            Some((set.token.clone(), 0))
+        );
+        assert!(!store.question_late_state(&set).unwrap().0);
+        for (id, value) in [(1, "A"), (2, "A"), (3, "B")] {
+            store.admit_update(&input(id, 100, value)).unwrap();
+            store.begin_update(id).unwrap();
+            assert_eq!(
+                store
+                    .admit_question_v2_answer(&set, 0, id, value, true)
+                    .unwrap(),
+                id != 2
+            );
+        }
+        assert_eq!(
+            store.question_set(&set.token).unwrap().unwrap().items[0].revision,
+            2
+        );
+        store.submit_question_v2_answers(&set).unwrap();
+        store
+            .resolve_question_answers(turn, &set.request_id, true)
+            .unwrap();
+        store.record_turn_finished(turn, "completed", None).unwrap();
+        assert!(store.question_late_state(&set).unwrap().0);
+        drop(store);
+        let store = Store::open(tmp.path(), &[100], &defaults()).unwrap();
+        let set = store.question_set("durable-question").unwrap().unwrap();
+        assert_eq!(set.items[0].answer.as_deref(), Some("B"));
+        assert_eq!(set.items[0].revision, 2);
+        assert!(store.question_late_state(&set).unwrap().0);
+        store.clear_session_conversation(key).unwrap();
+        store.set_session_codex_thread(key, "thread").unwrap();
+        assert!(!store.question_scope_current(&set).unwrap());
+        assert!(!store.question_late_state(&set).unwrap().0);
+        store.delete_session(key).unwrap();
+        assert!(store.question_set(&set.token).unwrap().is_none());
     }
 
     #[test]

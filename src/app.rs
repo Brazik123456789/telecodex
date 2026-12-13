@@ -25,6 +25,7 @@ mod icons;
 mod io;
 mod presentation;
 mod questions;
+mod questions_v2;
 mod rename;
 mod support;
 mod turns;
@@ -88,6 +89,8 @@ struct AppShared {
     history_page_cache: Mutex<HistoryPageCache>,
     pending_approvals: Mutex<HashMap<String, PendingApproval>>,
     pending_questions: Mutex<HashMap<String, questions::PendingDialogue>>,
+    pending_questions_v2: Mutex<HashMap<String, questions_v2::Pending>>,
+    question_turn_changed: tokio::sync::Notify,
     pending_icon_pickers: Mutex<HashMap<String, icons::PendingIconPicker>>,
     pending_codex_login: Mutex<Option<PendingCodexLogin>>,
     codex_login_backoff_until: Mutex<Option<Instant>>,
@@ -112,6 +115,7 @@ struct QueuedTurn {
     request: TurnRequest,
     chat_kind: String,
     update_id: Option<i64>,
+    question_origin: Option<String>,
 }
 
 tokio::task_local! {
@@ -221,6 +225,9 @@ impl App {
         let token = config.telegram.resolve_token()?;
         let telegram = TelegramClient::new(token, config.telegram.api_base.clone());
         let me = telegram.get_me().await.context("telegram getMe failed")?;
+        if config.telegram.questions_v2 && config.telegram.trusted_broker {
+            telegram.require_question_protocol().await?;
+        }
         let handy_model_dir = detect_handy_parakeet_model_dir();
         let session_defaults = SessionDefaults::from(&config.codex);
         let store = Store::open(
@@ -249,6 +256,8 @@ impl App {
                 history_page_cache: Mutex::new(HistoryPageCache::default()),
                 pending_approvals: Mutex::new(HashMap::new()),
                 pending_questions: Mutex::new(HashMap::new()),
+                pending_questions_v2: Mutex::new(HashMap::new()),
+                question_turn_changed: tokio::sync::Notify::new(),
                 pending_icon_pickers: Mutex::new(HashMap::new()),
                 pending_codex_login: Mutex::new(None),
                 codex_login_backoff_until: Mutex::new(None),
@@ -395,6 +404,16 @@ impl App {
 
     async fn process_update(&self, update: crate::telegram::Update) -> Result<()> {
         update.validate_broker_batch(self.shared.config.telegram.trusted_broker)?;
+        if update.brazikai_question_reply.is_some()
+            && (!self.shared.config.telegram.trusted_broker
+                || !self.shared.config.telegram.questions_v2
+                || update.brazikai_batch.is_some())
+        {
+            bail!(
+                "qualified question reply requires question v2 trusted broker and no material batch"
+            );
+        }
+        let question_proof = update.brazikai_question_reply;
         let batch = update.brazikai_batch;
         if let Some(callback) = update.callback_query {
             self.process_callback_query(callback).await?;
@@ -448,10 +467,15 @@ impl App {
             && message.forward_origin.is_none()
             && message.forward_date.is_none()
             && message.text.is_some();
-        if question_eligible
-            && questions::handle_text_answer(self.shared.clone(), &message, from.id, text).await?
-        {
-            return Ok(());
+        if question_eligible {
+            let handled = if self.shared.config.telegram.questions_v2 {
+                questions_v2::text(self, &message, from.id, text, question_proof.as_ref()).await?
+            } else {
+                questions::handle_text_answer(self.shared.clone(), &message, from.id, text).await?
+            };
+            if handled {
+                return Ok(());
+            }
         }
         if !material_only && self.dispatch_command_text(&user, &message, text).await? {
             return Ok(());
@@ -550,6 +574,11 @@ impl App {
         let Some(data) = callback.data else {
             return Ok(());
         };
+        if self.shared.config.telegram.questions_v2
+            && questions_v2::callback(self, &message, callback.from.id, &data).await?
+        {
+            return Ok(());
+        }
         if questions::handle_callback(self.shared.clone(), &message, callback.from.id, &data)
             .await?
         {
@@ -766,7 +795,12 @@ impl App {
             }
             ParsedInput::Bridge(command) => match command {
                 BridgeCommand::Questions => {
-                    questions::show_pending(self.shared.clone(), message, user.tg_user_id).await?;
+                    if self.shared.config.telegram.questions_v2 {
+                        questions_v2::show(self.shared.clone(), message, user.tg_user_id).await?;
+                    } else {
+                        questions::show_pending(self.shared.clone(), message, user.tg_user_id)
+                            .await?;
+                    }
                 }
                 BridgeCommand::Collaboration { mode, prompt } => {
                     let session = self.ensure_resolved_session(session_key, user.tg_user_id)?;
@@ -1074,7 +1108,7 @@ impl App {
                     }
                 }
                 BridgeCommand::Stop => {
-                    if self.stop_session(session_key).await {
+                    if self.stop_session(session_key).await? {
                         self.send_status(
                             message.chat.id,
                             message.message_thread_id,
@@ -1784,6 +1818,25 @@ impl App {
     }
 
     async fn enqueue_turn(&self, request: TurnRequest, chat_kind: &str) -> Result<()> {
+        self.enqueue_turn_inner(request, chat_kind, None).await
+    }
+
+    async fn enqueue_question_turn(
+        &self,
+        request: TurnRequest,
+        chat_kind: &str,
+        origin: String,
+    ) -> Result<()> {
+        self.enqueue_turn_inner(request, chat_kind, Some(origin))
+            .await
+    }
+
+    async fn enqueue_turn_inner(
+        &self,
+        request: TurnRequest,
+        chat_kind: &str,
+        question_origin: Option<String>,
+    ) -> Result<()> {
         self.ensure_session(request.session_key, request.from_user_id)?;
         let handle = self.worker_for(request.session_key).await?;
         let update_id = HUMAN_UPDATE_ID.try_with(|id| *id).ok();
@@ -1796,6 +1849,7 @@ impl App {
                 request,
                 chat_kind: chat_kind.to_string(),
                 update_id,
+                question_origin,
             })
             .map_err(|_| anyhow!("session worker dropped"));
         if queued.is_err() {
@@ -1920,16 +1974,20 @@ impl App {
         Ok(handle)
     }
 
-    async fn stop_session(&self, key: SessionKey) -> bool {
+    async fn stop_session(&self, key: SessionKey) -> Result<bool> {
+        if self.shared.config.telegram.questions_v2 {
+            self.shared.store.revoke_question_sets(key)?;
+        }
+        self.shared.question_turn_changed.notify_waiters();
         let handle = self.workers.lock().await.get(&key).cloned();
         let Some(handle) = handle else {
-            return false;
+            return Ok(false);
         };
         if let Some(cancel) = handle.cancel.lock().expect("cancel mutex poisoned").clone() {
             cancel.cancel();
-            true
+            Ok(true)
         } else {
-            false
+            Ok(false)
         }
     }
 

@@ -532,3 +532,9 @@ if __name__ == '__main__':
     binary = str(pathlib.Path(sys.argv[1]).resolve())
     for mode in sys.argv[2:] or ['broker_material','implicit_reply','force_reply','roundtrip','async','numeric','long','two_topics','default','cancel','stop','secret','restart','restart_gap','disconnect','unsupported','wrong_receipt','reopen_failure','question_send_failure','answer_store_failure','receipt_store_failure','initial_send_failure','initial_receipt_store_failure']:
         scenario(binary, mode)
+
+    if len(sys.argv)==2:
+        # The opt-in lifecycle is an additive gate; all 23 legacy journeys above remain.
+        from questions_v2_io import run
+        for mode in ['v2_open','v2_late','v2_restart','v2_stop','v2_partial','v2_unresolved','v2_cancel','v2_broker','v2_rejected']:
+            run(binary,mode)

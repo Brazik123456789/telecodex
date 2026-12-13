@@ -111,6 +111,18 @@ pub(super) async fn begin_dialogue(
     request: UserInputRequest,
     closed: CancellationToken,
 ) -> Result<oneshot::Receiver<UserInputDecision>> {
+    if shared.config.telegram.questions_v2 {
+        return super::questions_v2::begin(
+            shared,
+            session,
+            local_turn_id,
+            requester,
+            request_id,
+            request,
+            closed,
+        )
+        .await;
+    }
     request.validate()?;
     let token = Uuid::now_v7().simple().to_string();
     let (responder, receiver) = oneshot::channel();

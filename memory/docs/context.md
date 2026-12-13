@@ -37,3 +37,8 @@ multi-chunk delivery reuses acknowledged message IDs rather than sending duplica
 Use the synthetic loopback suites in tests/ to qualify these boundaries without
 live Telegram or model calls. Integration failures must be reproduced before a
 fix is accepted; format/lint success alone does not establish delivery correctness.
+
+Opt-in [question protocol v2](../../docs/native-questions-v2.md) is a maintained-fork
+candidate for separate canonical question messages and known-complete late
+continuation. Legacy mode remains the default; broker/voice integration requires
+its separately qualified protocol, not a visible-header heuristic.
