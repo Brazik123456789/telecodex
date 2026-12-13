@@ -123,9 +123,13 @@ Use the committed Rust 1.95.0 and Cargo.lock, `--no-default-features` (audio=fal
 fmt, locked tests, clippy, and affected actual localhost HTTP/WebSocket/SQLite
 journeys. The default `tests/questions_io.py QUALIFIED_BINARY` runs the unchanged
 23 legacy journeys plus opt-in `questions_v2_io.py` lifecycle cases. Existing
-`ingress_io.py`, icons and activity gates remain required. BAI's future exact-pin
-full9 route automatically includes these additive cases through the existing
-questions entrypoint; no overlay or skipped guard is needed.
+`ingress_io.py`, icons and activity gates remain required. BAI's exact-pin full10 route includes these additive cases through the existing
+questions entrypoint plus actual prepared question/voice composition. The combined
+source incorporates the accepted activity deadline/phase fix from master: current
+phase is rendered after the rate permit, and cancellation plus late-question
+authorization are checked before the provider future is polled. No overlay or
+skipped guard is needed; current-head qualification and independent QA remain
+required before integration.
 
 Keep exact source SHA, feature/lock digest, binary hash and immutable build receipt.
 Do not label an earlier immutable reader as a rebuild of this candidate. Independent
