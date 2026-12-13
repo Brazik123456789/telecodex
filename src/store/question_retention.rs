@@ -488,4 +488,47 @@ mod tests {
         );
         assert!(store.pending_retention_binding(key).unwrap().is_none());
     }
+    #[test]
+    fn explicit_same_thread_attach_invalidates_controls_but_observed_same_id_is_noop() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let key = SessionKey::new(100, Some(7));
+        let store = Store::open(file.path(), &[100], &defaults()).unwrap();
+        let session = store.ensure_session(key, 100, &defaults()).unwrap();
+        store.set_session_codex_thread(key, "source").unwrap();
+        let turn = store
+            .record_turn_started(
+                session.id,
+                &TurnRequest {
+                    session_key: key,
+                    from_user_id: 100,
+                    prompt: "synthetic question".into(),
+                    runtime_instructions: None,
+                    attachments: vec![],
+                    review_mode: None,
+                    override_search_mode: None,
+                },
+            )
+            .unwrap();
+        let set=QuestionSet{token:"manual-origin".into(),key,owner:100,local_turn:turn,request_id:crate::user_input::NativeRequestId::Number(17),revoked:false,items:vec![],request:serde_json::from_value(serde_json::json!({"threadId":"source","turnId":"native-turn","itemId":"item","isBlocking":true,"questions":[{"id":"one","header":"One","question":"Choose","options":null}]})).unwrap()};
+        store.create_question_set(&set).unwrap();
+        let set = store.question_set(&set.token).unwrap().unwrap();
+        assert!(store.claim_question_display(&set.token, 0).unwrap());
+        store.question_display_receipt(&set, 0, Some(500)).unwrap();
+        let set = store.question_set(&set.token).unwrap().unwrap();
+        assert!(store.question_scope_current(&set).unwrap());
+        assert!(store.retention_origin(&set, 0).is_ok());
+        let before = store.retention_session(key).unwrap();
+        store.set_session_codex_thread(key, "source").unwrap();
+        let observed = store.retention_session(key).unwrap();
+        assert_eq!(observed.manual_generation, before.manual_generation);
+        assert_eq!(observed.binding_epoch, before.binding_epoch);
+        assert!(store.question_scope_current(&set).unwrap());
+        store.attach_session_codex_thread(key, "source").unwrap();
+        let attached = store.retention_session(key).unwrap();
+        assert_eq!(attached.manual_generation, before.manual_generation + 1);
+        assert_eq!(attached.binding_epoch, before.binding_epoch);
+        assert_eq!(attached.thread.as_deref(), Some("source"));
+        assert!(!store.question_scope_current(&set).unwrap());
+        assert!(store.retention_origin(&set, 0).is_err());
+    }
 }

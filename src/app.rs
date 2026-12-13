@@ -1785,7 +1785,7 @@ impl App {
     ) -> Result<crate::models::SessionRecord> {
         self.shared
             .store
-            .set_session_codex_thread(session.key, &summary.id)?;
+            .attach_session_codex_thread(session.key, &summary.id)?;
         if !session_title_is_present(session) {
             self.shared.store.set_session_title(
                 session.key,

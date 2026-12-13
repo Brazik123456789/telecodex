@@ -587,6 +587,16 @@ impl Store {
         )
     }
 
+    /// Explicit operator attachment invalidates controls even when the ID is unchanged.
+    /// Automatic ThreadStarted/turn completion use the separate ordinary setter.
+    pub fn attach_session_codex_thread(
+        &self,
+        key: SessionKey,
+        codex_thread_id: &str,
+    ) -> Result<()> {
+        self.update_session_field(key,"UPDATE sessions SET manual_generation=manual_generation+1,question_epoch=question_epoch+CASE WHEN codex_thread_id IS NOT ?3 THEN 1 ELSE 0 END,codex_thread_id=?3,force_fresh_thread=0,updated_at=?4 WHERE chat_id=?1 AND thread_id=?2",params![key.chat_id,key.thread_id,codex_thread_id,now_string()])
+    }
+
     pub fn set_session_title(&self, key: SessionKey, session_title: Option<&str>) -> Result<()> {
         self.update_session_field(
             key,

@@ -294,7 +294,7 @@ impl Store {
     pub fn question_scope_current(&self, set: &QuestionSet) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let current:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM question_sets_v2 q JOIN sessions s ON s.id=q.session_id
-            WHERE q.token=?1 AND q.revoked=0 AND s.question_epoch=q.binding_epoch AND s.codex_thread_id=?2 AND s.force_fresh_thread=0)",
+            WHERE q.token=?1 AND q.revoked=0 AND q.manual_generation=s.manual_generation AND s.question_epoch=q.binding_epoch AND s.codex_thread_id=?2 AND s.force_fresh_thread=0)",
             params![set.token,set.request.thread_id],|r|r.get(0))?;
         drop(conn);
         Ok(current)

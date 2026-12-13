@@ -70,7 +70,9 @@ confirmed binding. Full answer proofs fold native edge segments against the
 original-question-to-current-target OWN chain, preserving its immutable origin.
 
 Explicit stop/revoke, clear/reset, cwd/template changes and changed manual thread
-attachment invalidate generation/binding. They cannot acquire an automatic alias.
+attachment invalidate generation/binding. Explicit `/use` attachment increments
+manual generation even for the same thread ID; automatic observation/completion
+of that same ID does not. They cannot acquire an automatic alias.
 SIGTERM/SIGINT process shutdown does not call manual stop/revoke or change that
 generation. This capability does **not** certify that all official writer
 processes stopped: the BAI owner/helper must prove that separately. Interrupted,
