@@ -192,8 +192,44 @@ IDs и send intent хранятся в `activity_messages` с turn/chat/topic sc
 использует только собственный receipt; broker дополнительно проверяет worker и topic.
 Startup удаляет известные остатки или заменяет их статичным UNKNOWN; никакого replay
 provider. Неизвестный send без ID нельзя гарантированно удалить: автоматической
-повторной отправки нет, сохраняются ограничения underlying unknown fencing. Cleanup
-bounded (6 секунд на операцию); отказ удаления получает попытку статичного terminal edit и не подавляет final. Неудачный известный
+повторной отправки нет, сохраняются ограничения underlying unknown fencing. Terminal cleanup
+bounded (6 секунд суммарно на mutex и delete/fallback); отказ удаления получает попытку статичного terminal edit и не подавляет final. Неудачный известный
 cleanup receipt остаётся для следующего startup. После отказа transport spinner не
 обновляется; уже доставленная последняя рамка статична. Это best-effort deletion,
 не обещание удаления при недоступном Telegram.
+
+
+### Activity deadline: local queue and HTTP (fork Issue11)
+
+Для activity initial send и running edit local limiter ожидание отделено от
+transport: максимум 30 секунд известного pre-HTTP ожидания, затем максимум
+6 секунд HTTP/receipt. Общие per-chat/global rate limits не меняются. Только
+после разрешения limiter синхронный callback durably фиксирует send intent,
+после него выполняется единственный HTTP request. `NotDispatched` означает,
+что HTTP не начинался; dispatched error считается UNKNOWN, кроме явно
+подтверждённого rate-limit rejection по прежнему контракту. Uncertain Send
+автоматически не повторяется. Исчерпанное локальное ожидание останавливает
+этот UI без фиктивной отправки или продления provider work.
+
+Owner stop передаётся до первого await `Activity::start`: отмена известной
+очереди не ждёт создания handle и не записывает intent/не вызывает HTTP.
+Provider future после такой отмены не запускается; обычный terminal cleanup
+сохраняется. Phase updates не ждут mutex сетевого tick. Terminal stop сначала
+отменяет queued UI/timer и помечает phase stopped, затем имеет **общий** budget
+6 секунд на mutex и cleanup, включая fallback. Поэтому queued tick не держит
+final за 30-секундным ожиданием. Уже возможный HTTP write остаётся uncertain;
+известные/неопределённые receipts сохраняются для scoped startup cleanup,
+никакого provider replay. При transport failure невозможно обещать мгновенное
+удаление сообщения без полученного ID.
+
+Synthetic qualification включает обычный preceding outbound → queued activity,
+known queue timeout/cancel без callback/HTTP, dispatched error без retry,
+stop queued tick и owner stop до возврата initial handle; существующие
+cleanup/final/receipt-scope tests сохраняются. Это не live Telegram приёмка.
+
+Phase рендерится повторно **после** local permit, непосредственно перед intent/HTTP,
+как для initial send, так и для edit. Pre-wait preview используется только для
+пропуска неизменного статуса; `last_text` хранит реально отправленный текст.
+Поэтому queued Running не публикуется позднее как «работаю», если к permit
+runtime уже перешёл в Waiting/Paused/UNKNOWN. Очередной stop всё так же отменяет
+положительно pre-HTTP вызов, без retry после неопределённой отправки.

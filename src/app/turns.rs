@@ -125,7 +125,8 @@ pub(super) async fn process_turn(
     };
     let _activity_task = if shared.config.telegram.activity_indicator {
         let (activity, task) =
-            super::activity::Activity::start(shared.clone(), session.key, turn_id).await;
+            super::activity::Activity::start(shared.clone(), session.key, turn_id, cancel.clone())
+                .await;
         sink.lock().await.activity = Some(activity);
         Some(task)
     } else {
@@ -156,13 +157,7 @@ pub(super) async fn process_turn(
         }),
         None => true,
     };
-    let run_result = if !question_authorized
-        || (queued.question_origin.is_some() && cancel.is_cancelled())
-    {
-        Err(anyhow!(
-            "codex turn cancelled: late question authorization changed"
-        ))
-    } else {
+    let run =
         shared
             .codex
             .run_turn(&session, &runtime_request, cancel.clone(), steer_rx, {
@@ -264,8 +259,19 @@ pub(super) async fn process_turn(
                         }
                     }
                 }
-            })
-            .await
+            });
+    // Building an async future performs no provider IO. Preserve the current
+    // question authorization and cancellation gates before polling it.
+    let run_result = if !question_authorized {
+        drop(run);
+        Err(anyhow!(
+            "codex turn cancelled: late question authorization changed"
+        ))
+    } else if cancel.is_cancelled() {
+        drop(run);
+        Err(anyhow!("codex turn cancelled"))
+    } else {
+        run.await
     };
 
     shared
@@ -629,7 +635,7 @@ pub(super) fn saved_thread_is_unavailable(error: &anyhow::Error) -> bool {
 }
 
 struct LiveTurnSink {
-    activity: Option<Arc<Mutex<super::activity::Activity>>>,
+    activity: Option<super::activity::ActivityHandle>,
     activity_waiting: std::collections::HashSet<String>,
     activity_final_started: bool,
     shared: Arc<AppShared>,
@@ -707,7 +713,7 @@ impl LiveTurnSink {
                 } else {
                     phase
                 };
-            activity.lock().await.phase(phase);
+            activity.phase(phase);
         }
     }
 
@@ -718,7 +724,7 @@ impl LiveTurnSink {
 
     async fn stop_activity(&mut self) {
         if let Some(activity) = &self.activity {
-            activity.lock().await.stop().await;
+            activity.stop().await;
         }
     }
 
@@ -1927,9 +1933,13 @@ Hi. What should we do next?"
             4096,
         )
         .await;
-        let (activity, _task) =
-            super::super::activity::Activity::start(sink.shared.clone(), sink.session_key, 71)
-                .await;
+        let (activity, _task) = super::super::activity::Activity::start(
+            sink.shared.clone(),
+            sink.session_key,
+            71,
+            CancellationToken::new(),
+        )
+        .await;
         sink.activity = Some(activity);
         sink.handle_event(CodexEvent::ThreadStarted("fixture-thread".to_string()))
             .await
