@@ -69,6 +69,17 @@ readback operation, never as provider turn replay. Provider writes require a
 confirmed binding. Full answer proofs fold native edge segments against the
 original-question-to-current-target OWN chain, preserving its immutable origin.
 
+Normal native bootstrap performs a one-shot confirmation of current applied
+edges after its exclusive Store lease and before activity recovery, provider
+children or polling. Stored issuer must equal the private pinned configuration;
+confirmation only updates that exact edge and never changes inbox status or
+replays a provider request. A failed confirmation keeps bootstrap held. The BAI
+controller also needs a reachable preparation path under its OWN recovery lease:
+its readonly native-edge/transition JOIN can idempotently confirm its own app
+journal before readiness permits native boot, without writing native SQL. Native
+boot must then confirm the native edge before ingress; app-only confirmation is
+not a provider-write grant. Both layers require paired runtime qualification.
+
 Explicit stop/revoke, clear/reset, cwd/template changes and changed manual thread
 attachment invalidate generation/binding. Explicit `/use` attachment increments
 manual generation even for the same thread ID; automatic observation/completion
@@ -138,9 +149,9 @@ writer-stop attestation, cleanup or authentication.
 
 Required text gates remain fmt, locked no-default tests, all-targets clippy with
 warnings denied, build, ingress, icons and all 23 legacy + 9 q2 question journeys.
-The same existing question entrypoint also runs seven retention lifecycle variants:
+The same existing question entrypoint also runs eight retention lifecycle variants:
 text, callback, synthetic complete-ASR source, restart, full live answer map,
-explicit stop and unresolved parent. Exact-source immutable binary/lock receipt,
+explicit stop, unresolved parent and lost-confirmation restart without replay. Exact-source immutable binary/lock receipt,
 paired BAI composition and fresh independent QA are required before promotion.
 Rollback disables retention and restores a qualified binary while preserving its
 private journals; an old inspector/binary must never be presented as retention

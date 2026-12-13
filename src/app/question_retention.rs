@@ -3,6 +3,45 @@ use super::*;
 use crate::question_retention as wire;
 use crate::store::questions::QuestionSet;
 
+/// One-shot startup readback after Store::open owns its instance lease. This
+/// confirms current applied edges only; it never creates/dispatches/replays input.
+pub(super) async fn recover(
+    store: &Store,
+    telegram: &TelegramClient,
+    config: &crate::config::TelegramConfig,
+) -> Result<()> {
+    let Some(issuer) = config.retention_issuer()? else {
+        return Ok(());
+    };
+    for (edge, prepared) in store.pending_retention_bindings()? {
+        confirm(store, telegram, &issuer, edge, &prepared).await?;
+    }
+    Ok(())
+}
+async fn confirm(
+    store: &Store,
+    telegram: &TelegramClient,
+    issuer: &wire::Issuer,
+    edge: i64,
+    prepared: &wire::BindingProof,
+) -> Result<()> {
+    if &prepared.issuer != issuer {
+        bail!("stored retention transition issuer differs from pinned configuration");
+    }
+    let request = wire::ConfirmRequest {
+        schema: 1,
+        purpose: "confirm_binding".into(),
+        transition_id: prepared.transition_id.clone(),
+        native_edge_id: edge,
+        session_id: prepared.session_id,
+        target_binding_epoch: prepared.target_binding_epoch,
+        manual_generation: prepared.manual_generation,
+    };
+    let proof: wire::BindingProof = telegram.question_retention(&request).await?;
+    proof.validate_confirm(prepared, edge)?;
+    store.confirm_retention_binding(edge, &proof)
+}
+
 pub(super) async fn binding(
     shared: &AppShared,
     key: SessionKey,
@@ -34,18 +73,7 @@ pub(super) async fn binding(
         shared.store.apply_retention_binding(&request, &proof)?;
     }
     if let Some((id, prepared)) = shared.store.pending_retention_binding(key)? {
-        let request = wire::ConfirmRequest {
-            schema: 1,
-            purpose: "confirm_binding".into(),
-            transition_id: prepared.transition_id.clone(),
-            native_edge_id: id,
-            session_id: prepared.session_id,
-            target_binding_epoch: prepared.target_binding_epoch,
-            manual_generation: prepared.manual_generation,
-        };
-        let proof: wire::BindingProof = shared.telegram.question_retention(&request).await?;
-        proof.validate_confirm(&prepared, id)?;
-        shared.store.confirm_retention_binding(id, &proof)?;
+        confirm(&shared.store, &shared.telegram, &issuer, id, &prepared).await?;
     }
     Ok(())
 }
@@ -114,18 +142,7 @@ pub(super) async fn before_write(
         bail!("provider target differs from native binding");
     }
     if let Some((id, prepared)) = shared.store.pending_retention_binding(key)? {
-        let request = wire::ConfirmRequest {
-            schema: 1,
-            purpose: "confirm_binding".into(),
-            transition_id: prepared.transition_id.clone(),
-            native_edge_id: id,
-            session_id: prepared.session_id,
-            target_binding_epoch: prepared.target_binding_epoch,
-            manual_generation: prepared.manual_generation,
-        };
-        let proof: wire::BindingProof = shared.telegram.question_retention(&request).await?;
-        proof.validate_confirm(&prepared, id)?;
-        shared.store.confirm_retention_binding(id, &proof)?;
+        confirm(&shared.store, &shared.telegram, &issuer, id, &prepared).await?;
     }
     let updates = if let Some(id) = request_id {
         shared.store.retention_updates_for_request(local_turn, id)?

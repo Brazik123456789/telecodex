@@ -110,6 +110,16 @@ impl Store {
         tx.commit()?;
         Ok(id)
     }
+    pub fn pending_retention_bindings(&self) -> Result<Vec<(i64, BindingProof)>> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let mut query=conn.prepare("SELECT e.edge_id,e.proof_json FROM question_retention_edges e JOIN sessions s ON s.id=e.session_id WHERE e.state='applied' AND e.manual_generation=s.manual_generation AND e.target_binding_epoch=s.question_epoch AND e.target_thread=s.codex_thread_id AND s.force_fresh_thread=0 ORDER BY e.edge_id")?;
+        let rows = query
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(|(edge, json)| Ok((edge, serde_json::from_str(&json)?)))
+            .collect()
+    }
     pub fn pending_retention_binding(
         &self,
         key: SessionKey,

@@ -239,6 +239,7 @@ impl App {
             &config.startup_admin_ids,
             &session_defaults,
         )?;
+        question_retention::recover(&store, &telegram, &config.telegram).await?;
         activity::recover(&store, &telegram).await?;
         let codex = CodexRunner::new(config.codex.binary.clone())
             .with_shared_app_server(config.codex.shared_app_server)

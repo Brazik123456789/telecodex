@@ -35,8 +35,10 @@ class Questions(Journey):
                     elif self.path.endswith('/brazikaiQuestionRetentionProof'):
                         request=json.loads(self.rfile.read(int(self.headers.get('Content-Length','0'))))
                         result=owner.retention_proof(request)
-                        body=json.dumps({'ok':True,'result':result}).encode()
-                        self.send_response(200);self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
+                        unavailable=mode=='retention_confirmation_restart' and request['purpose']=='confirm_binding' and not getattr(owner,'confirmation_unavailable_consumed',False)
+                        if unavailable:owner.confirmation_unavailable_consumed=True
+                        body=json.dumps({'ok':False,'description':'synthetic lost confirmation response'} if unavailable else {'ok':True,'result':result}).encode()
+                        self.send_response(503 if unavailable else 200);self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
                     else:super().do_POST()
             self.telegram.RequestHandlerClass=Broker
             self.config.write_text(self.config.read_text().replace('[telegram]','[telegram]\ntrusted_broker=true'))
@@ -330,6 +332,21 @@ def retention_run(binary,mode):
         j.retention_chain=[{'cutover_id':n,'source_provider_epoch':epoch(n),'target_provider_epoch':epoch(n+1),'source_thread':'same-native-thread' if n==1 else 'owned-target-2','target_thread':'owned-target-'+str(n+1),'checkpoint_sha256':str(n)*64} for n in (1,2)]
         first=j.admit(callback=j.button(controls[0],':0')) if mode=='retention_callback' else j.admit('Fresh complete ASR' if mode=='retention_asr' else 'Fresh retained text',reply=controls[0][0]['message_id'])
         starts=lambda:[r for r in j.rpc if r.get('method')=='turn/start']
+        if mode=='retention_confirmation_restart':
+            j.wait(lambda:j.row('SELECT state FROM question_retention_edges')==[('applied',)] and j.row('SELECT status FROM turns ORDER BY id')==[('completed',),('failed',)] and j.row('SELECT status FROM incoming_updates WHERE update_id=?',(first,))==[('undetermined',)])
+            assert len(starts())==1
+            before_status=j.row('SELECT status FROM incoming_updates WHERE update_id=?',(first,))
+            assert before_status==[('undetermined',)]
+            j.stop();j.start()
+            j.wait(lambda:j.row('SELECT state FROM question_retention_edges')==[('confirmed',)])
+            assert len(starts())==1 and not j.answers
+            assert j.row('SELECT status FROM incoming_updates WHERE update_id=?',(first,))==before_status
+            held=j.admit('Fresh reply after uncertain dispatch',reply=controls[1][0]['message_id'])
+            j.wait(lambda:j.row('SELECT status FROM incoming_updates WHERE update_id=?',(held,))==[('handled',)])
+            assert len(starts())==1 and not j.answers
+            assert len([r for r in j.retention_calls if r['purpose']=='confirm_binding'])==2
+            print(json.dumps({'scenario':mode,'startup_confirmation_without_ingress_trigger':True,'unknown_input_unchanged':True,'provider_replay':False}),flush=True)
+            return
         j.wait(lambda:len(starts())==2)
         assert starts()[1]['params']['threadId']=='owned-target-3'
         prompt=starts()[1]['params']['input'][0]['text']
@@ -347,5 +364,5 @@ def retention_run(binary,mode):
 
 
 if __name__=='__main__':
-    for mode in sys.argv[2:] or ['v2_open','v2_late','v2_restart','v2_stop','v2_partial','v2_unresolved','v2_cancel','v2_broker','v2_rejected','retention_text','retention_callback','retention_asr','retention_restart','retention_open','retention_stop','retention_unresolved']:
+    for mode in sys.argv[2:] or ['v2_open','v2_late','v2_restart','v2_stop','v2_partial','v2_unresolved','v2_cancel','v2_broker','v2_rejected','retention_text','retention_callback','retention_asr','retention_restart','retention_open','retention_stop','retention_unresolved','retention_confirmation_restart']:
         (retention_run if mode.startswith('retention_') else run)(str(pathlib.Path(sys.argv[1]).resolve()),mode)

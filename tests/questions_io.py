@@ -539,5 +539,5 @@ if __name__ == '__main__':
         for mode in ['v2_open','v2_late','v2_restart','v2_stop','v2_partial','v2_unresolved','v2_cancel','v2_broker','v2_rejected']:
             run(binary,mode)
 
-        for mode in ['retention_text','retention_callback','retention_asr','retention_restart','retention_open','retention_stop','retention_unresolved']:
+        for mode in ['retention_text','retention_callback','retention_asr','retention_restart','retention_open','retention_stop','retention_unresolved','retention_confirmation_restart']:
             retention_run(binary,mode)
