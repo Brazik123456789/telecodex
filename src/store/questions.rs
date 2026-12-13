@@ -60,8 +60,8 @@ impl Store {
         if thread.as_deref() != Some(&set.request.thread_id) {
             return Err(anyhow!("question binding is not current"));
         }
-        tx.execute("INSERT INTO question_sets_v2(token,chat_id,topic_id,owner_id,local_turn,session_id,binding_epoch,request_id,request_json)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![set.token,set.key.chat_id,set.key.thread_id,set.owner,set.local_turn,
+        tx.execute("INSERT INTO question_sets_v2(token,chat_id,topic_id,owner_id,local_turn,session_id,binding_epoch,request_id,request_json,manual_generation)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,(SELECT manual_generation FROM sessions WHERE id=?6))",params![set.token,set.key.chat_id,set.key.thread_id,set.owner,set.local_turn,
                 session,epoch,serde_json::to_string(&set.request_id)?,serde_json::to_string(&set.request)?])?;
         for (index, q) in set.request.questions.iter().enumerate() {
             tx.execute(
@@ -267,6 +267,7 @@ impl Store {
 
     pub fn revoke_question_sets(&self, key: SessionKey) -> Result<()> {
         let conn = self.conn.lock().expect("store mutex poisoned");
+        conn.execute("UPDATE sessions SET manual_generation=manual_generation+1 WHERE chat_id=?1 AND thread_id=?2",params![key.chat_id,key.thread_id])?;
         conn.execute(
             "UPDATE question_sets_v2 SET revoked=1 WHERE chat_id=?1 AND topic_id=?2",
             params![key.chat_id, key.thread_id],
@@ -292,17 +293,29 @@ impl Store {
 
     pub fn question_scope_current(&self, set: &QuestionSet) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM question_sets_v2 q JOIN sessions s ON s.id=q.session_id
-            WHERE q.token=?1 AND q.revoked=0 AND s.question_epoch=q.binding_epoch AND s.codex_thread_id=?2 AND s.force_fresh_thread=0)",
-            params![set.token,set.request.thread_id],|r|r.get(0))?)
+        let current:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM question_sets_v2 q JOIN sessions s ON s.id=q.session_id
+            WHERE q.token=?1 AND q.revoked=0 AND q.manual_generation=s.manual_generation AND s.question_epoch=q.binding_epoch AND s.codex_thread_id=?2 AND s.force_fresh_thread=0)",
+            params![set.token,set.request.thread_id],|r|r.get(0))?;
+        drop(conn);
+        Ok(current)
     }
 
     pub fn question_late_state(&self, set: &QuestionSet) -> Result<(bool, bool)> {
+        self.question_late_state_with_retention(set, false)
+    }
+
+    pub fn question_late_state_with_retention(
+        &self,
+        set: &QuestionSet,
+        enabled: bool,
+    ) -> Result<(bool, bool)> {
+        let scope =
+            self.question_scope_current(set)? || (enabled && self.retention_scope_current(set)?);
         let conn = self.conn.lock().expect("store mutex poisoned");
         let current:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM question_sets_v2 q JOIN sessions s ON s.id=q.session_id JOIN turns t ON t.id=q.local_turn
-            WHERE q.token=?1 AND q.revoked=0 AND s.question_epoch=q.binding_epoch AND s.codex_thread_id=?2 AND s.force_fresh_thread=0 AND t.status='completed')",
-            params![set.token,set.request.thread_id],|r|r.get(0))?;
-        if !current {
+            WHERE q.token=?1 AND q.revoked=0 AND s.force_fresh_thread=0 AND t.status='completed')",
+            params![set.token],|r|r.get(0))?;
+        if !current || !scope {
             return Ok((false, false));
         }
         let unknown:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM incoming_updates u JOIN turns t ON t.id=u.turn_id

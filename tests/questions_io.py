@@ -535,6 +535,9 @@ if __name__ == '__main__':
 
     if len(sys.argv)==2:
         # The opt-in lifecycle is an additive gate; all 23 legacy journeys above remain.
-        from questions_v2_io import run
+        from questions_v2_io import run, retention_run
         for mode in ['v2_open','v2_late','v2_restart','v2_stop','v2_partial','v2_unresolved','v2_cancel','v2_broker','v2_rejected']:
             run(binary,mode)
+
+        for mode in ['retention_text','retention_callback','retention_asr','retention_restart','retention_open','retention_stop','retention_unresolved','retention_confirmation_restart']:
+            retention_run(binary,mode)

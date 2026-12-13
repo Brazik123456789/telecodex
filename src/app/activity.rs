@@ -294,22 +294,30 @@ impl Activity {
                     return;
                 }
                 if self.message.is_none() {
-                    let received = if let Some(proof) = &send_proof {
-                        self.shared.store.activity_send_receipt(proof, &message)
-                    } else {
-                        self.shared
+                    if let Some(proof) = &send_proof {
+                        if self
+                            .shared
                             .store
-                            .activity_receipt(self.turn_id, message.message_id)
-                    };
-                    if received.is_err() {
-                        if let Some(proof) = &send_proof {
+                            .activity_send_receipt(proof, &message)
+                            .is_err()
+                        {
                             let _ = self.shared.store.activity_send_outcome(proof, "unknown");
+                            self.disabled = true;
+                            return;
                         }
-                        self.disabled = true;
-                        return;
                     }
                     self.message = Some(message.message_id);
                     self.anchor_at = Instant::now();
+                    if send_proof.is_none()
+                        && self
+                            .shared
+                            .store
+                            .activity_receipt(self.turn_id, message.message_id)
+                            .is_err()
+                    {
+                        // Preserve the legacy known-ID best-effort cleanup path.
+                        self.disabled = true;
+                    }
                 }
                 self.last_text = sent_text.expect("HTTP follows activity preparation");
             }
@@ -536,6 +544,53 @@ mod tests {
             .await
             .unwrap();
     }
+    #[tokio::test]
+    async fn activity_receipt_commit_failure_preserves_legacy_cleanup_and_fences_qualified_id() {
+        for qualified in [false, true] {
+            let replies = if qualified {
+                vec![delivered(11), delivered(12)]
+            } else {
+                vec![delivered(11), deleted(), delivered(12)]
+            };
+            let (mut a, _dir, server) = fixture_protocol(replies, qualified).await;
+            let db = rusqlite::Connection::open(&a.shared.config.db_path).unwrap();
+            let table = if qualified {
+                "activity_send_ops"
+            } else {
+                "activity_messages"
+            };
+            db.execute_batch(&format!("CREATE TRIGGER fixture_receipt_failure BEFORE UPDATE OF state ON {table} WHEN NEW.state='known' BEGIN SELECT RAISE(ABORT,'synthetic receipt error'); END;")).unwrap();
+            drop(db);
+            a.tick().await;
+            assert!(a.disabled);
+            if qualified {
+                assert!(a.message.is_none());
+                assert_eq!(send_ops(&a)[0].1, "unknown");
+                assert_eq!(send_ops(&a)[0].2, None);
+            } else {
+                assert_eq!(a.message, Some(11));
+            }
+            a.stop().await;
+            final_message(&a).await;
+            let calls = server.join().unwrap();
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|(path, _)| path.contains("/deleteMessage "))
+                    .count(),
+                usize::from(!qualified)
+            );
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|(_, body)| body.get("text").and_then(|v| v.as_str())
+                        == Some("Useful final answer"))
+                    .count(),
+                1
+            );
+        }
+    }
+
     #[tokio::test]
     async fn qualified_activity_send_hash_receipt_and_private_fields_do_not_escape_to_final() {
         let (mut a, _dir, server) = fixture_protocol(

@@ -6,6 +6,7 @@ mod commands;
 mod config;
 mod limits;
 mod models;
+mod question_retention;
 mod render;
 mod store;
 mod telegram;
@@ -30,6 +31,8 @@ async fn main() -> Result<()> {
                 "material_only_controls":true, "activity_indicator":1,
                 "question_protocols":[2], "question_protocol_default":1,
                 "activity_send_protocols":[1], "activity_send_default":0,
+                "question_retention_protocols":[1], "question_retention_default":0,
+                "question_retention_maintenance_stop":1,
                 "audio_transcription":cfg!(feature = "audio-transcription")
             })
         );
