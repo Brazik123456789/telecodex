@@ -431,14 +431,23 @@ impl TelegramClient {
         &self,
         request: SendMessage,
         cancel: &CancellationToken,
-        before_write: impl FnOnce() -> Result<()>,
+        before_write: impl FnOnce(&mut SendMessage) -> Result<()>,
     ) -> std::result::Result<Message, ActivityOutboundError> {
+        let chat = request.chat_id;
+        let topic = request.message_thread_id;
         self.post_activity(
-            request.chat_id,
+            chat,
             "sendMessage",
-            Some(&request),
+            request,
             cancel,
-            before_write,
+            move |request| {
+                before_write(request)?;
+                anyhow::ensure!(
+                    request.chat_id == chat && request.message_thread_id == topic,
+                    "activity scope changed before HTTP"
+                );
+                Ok(())
+            },
             ActivityRequestBudget::DEFAULT,
         )
         .await
@@ -448,13 +457,23 @@ impl TelegramClient {
         &self,
         request: EditMessageText,
         cancel: &CancellationToken,
+        before_write: impl FnOnce(&mut EditMessageText) -> Result<()>,
     ) -> std::result::Result<Message, ActivityOutboundError> {
+        let chat = request.chat_id;
+        let message = request.message_id;
         self.post_activity(
-            request.chat_id,
+            chat,
             "editMessageText",
-            Some(&request),
+            request,
             cancel,
-            || Ok(()),
+            move |request| {
+                before_write(request)?;
+                anyhow::ensure!(
+                    request.chat_id == chat && request.message_id == message,
+                    "activity receipt changed before HTTP"
+                );
+                Ok(())
+            },
             ActivityRequestBudget::DEFAULT,
         )
         .await
@@ -464,13 +483,13 @@ impl TelegramClient {
         &self,
         chat_id: i64,
         method: &str,
-        payload: Option<&T>,
+        mut payload: T,
         cancel: &CancellationToken,
-        before_write: impl FnOnce() -> Result<()>,
+        before_write: impl FnOnce(&mut T) -> Result<()>,
         budget: ActivityRequestBudget,
     ) -> std::result::Result<R, ActivityOutboundError>
     where
-        T: Serialize + ?Sized,
+        T: Serialize,
         R: DeserializeOwned,
     {
         // Waiting for our existing local limiter is positively before any HTTP write.
@@ -486,7 +505,7 @@ impl TelegramClient {
                 "activity cancelled before dispatch"
             )));
         }
-        before_write().map_err(ActivityOutboundError::NotDispatched)?;
+        before_write(&mut payload).map_err(ActivityOutboundError::NotDispatched)?;
         if cancel.is_cancelled() {
             return Err(ActivityOutboundError::NotDispatched(anyhow::anyhow!(
                 "activity cancelled before HTTP"
@@ -495,7 +514,7 @@ impl TelegramClient {
         // Do not cancel or replay a request after this boundary. Receipt/transport errors are uncertain.
         let result = match tokio::time::timeout(
             budget.http,
-            self.post_with_timeout(method, payload, budget.http),
+            self.post_with_timeout(method, Some(&payload), budget.http),
         )
         .await
         {
@@ -1571,9 +1590,9 @@ mod activity_outbound_tests {
             .post_activity(
                 -11,
                 "sendMessage",
-                Some(&SendMessage::html(-11, Some(7), "activity".to_string())),
+                SendMessage::html(-11, Some(7), "activity".to_string()),
                 &CancellationToken::new(),
-                || {
+                |_| {
                     count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     Ok(())
                 },
@@ -1611,13 +1630,9 @@ mod activity_outbound_tests {
                 .post_activity(
                     -11,
                     "sendMessage",
-                    Some(&SendMessage::html(
-                        -11,
-                        Some(7),
-                        "must not send".to_string(),
-                    )),
+                    SendMessage::html(-11, Some(7), "must not send".to_string()),
                     &cancel,
-                    || {
+                    |_| {
                         count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         Ok(())
                     },
@@ -1637,7 +1652,7 @@ mod activity_outbound_tests {
             .send_activity_message(
                 SendMessage::html(-11, Some(7), "callback rejected".to_string()),
                 &CancellationToken::new(),
-                || Err(anyhow::anyhow!("durable intent unavailable")),
+                |_| Err(anyhow::anyhow!("durable intent unavailable")),
             )
             .await;
         assert!(matches!(
@@ -1659,7 +1674,7 @@ mod activity_outbound_tests {
             .send_activity_message(
                 SendMessage::html(-11, Some(7), "activity".to_string()),
                 &CancellationToken::new(),
-                || {
+                |_| {
                     count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     Ok(())
                 },

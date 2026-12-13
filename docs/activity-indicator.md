@@ -226,3 +226,10 @@ Synthetic qualification включает обычный preceding outbound → q
 known queue timeout/cancel без callback/HTTP, dispatched error без retry,
 stop queued tick и owner stop до возврата initial handle; существующие
 cleanup/final/receipt-scope tests сохраняются. Это не live Telegram приёмка.
+
+Phase рендерится повторно **после** local permit, непосредственно перед intent/HTTP,
+как для initial send, так и для edit. Pre-wait preview используется только для
+пропуска неизменного статуса; `last_text` хранит реально отправленный текст.
+Поэтому queued Running не публикуется позднее как «работаю», если к permit
+runtime уже перешёл в Waiting/Paused/UNKNOWN. Очередной stop всё так же отменяет
+положительно pre-HTTP вызов, без retry после неопределённой отправки.

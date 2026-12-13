@@ -183,21 +183,29 @@ impl Activity {
             }
             self.message = None;
         }
-        let text = text(
-            &self.shared.config.telegram,
-            self.current_phase(),
-            self.frame,
-        );
+        let frame = self.frame;
+        let preview = text(&self.shared.config.telegram, self.current_phase(), frame);
         self.frame = (self.frame + 1) % 3;
-        if self.message.is_some() && self.last_text == text {
+        if self.message.is_some() && self.last_text == preview {
             return;
         }
+        let phase = self.phase.clone();
+        let config = &self.shared.config.telegram;
+        let mut sent_text = None;
+        let mut prepare_text = |target: &mut String| -> Result<()> {
+            let current = *phase.lock().expect("activity phase mutex poisoned");
+            anyhow::ensure!(current != Phase::Stopped, "activity stopped before HTTP");
+            *target = text(config, current, frame);
+            sent_text = Some(target.clone());
+            Ok(())
+        };
         let result = if let Some(message) = self.message {
             self.shared
                 .telegram
                 .edit_activity_message(
-                    EditMessageText::html(self.key.chat_id, message, text.clone()),
+                    EditMessageText::html(self.key.chat_id, message, preview),
                     &self.cancel,
+                    |request| prepare_text(&mut request.text),
                 )
                 .await
         } else {
@@ -210,10 +218,13 @@ impl Activity {
                     SendMessage::html(
                         key.chat_id,
                         Some(key.thread_id).filter(|id| *id != 0),
-                        text.clone(),
+                        preview,
                     ),
                     &self.cancel,
-                    move || shared.store.activity_intent(turn_id, key),
+                    |request| {
+                        prepare_text(&mut request.text)?;
+                        shared.store.activity_intent(turn_id, key)
+                    },
                 )
                 .await
         };
@@ -238,12 +249,12 @@ impl Activity {
                         self.disabled = true;
                     }
                 }
-                self.last_text = text;
+                self.last_text = sent_text.expect("HTTP follows activity preparation");
             }
             Err(ActivityOutboundError::Dispatched(error))
                 if super::support::is_message_not_modified(&error) =>
             {
-                self.last_text = text;
+                self.last_text = sent_text.expect("HTTP follows activity preparation");
             }
             Err(ActivityOutboundError::Dispatched(error)) => {
                 if let Some(seconds) = super::support::telegram_retry_after(&error) {
@@ -634,5 +645,65 @@ mod tests {
             calls.last().unwrap().1["text"],
             "Cancelled before provider start"
         );
+    }
+    #[tokio::test]
+    async fn queued_activity_samples_current_phase_and_remembers_actual_sent_text() {
+        let (a, _dir, server) =
+            fixture(vec![delivered(11), delivered(12), delivered(12), deleted()]).await;
+        let shared = a.shared.clone();
+        shared
+            .telegram
+            .send_message(SendMessage::html(
+                1,
+                Some(2),
+                "preceding normal message".into(),
+            ))
+            .await
+            .unwrap();
+        let handle = ActivityHandle {
+            phase: a.phase.clone(),
+            cancel: a.cancel.clone(),
+            state: Arc::new(Mutex::new(a)),
+        };
+        let (ready, waiting) = tokio::sync::oneshot::channel();
+        let state = handle.state.clone();
+        tokio::time::pause();
+        let tick = tokio::spawn(async move {
+            let mut a = state.lock().await;
+            let _ = ready.send(());
+            a.tick().await;
+        });
+        waiting.await.unwrap();
+        assert!(shared.store.activity_messages().unwrap().is_empty());
+        handle.phase(Phase::Waiting);
+        tokio::time::resume();
+        tick.await.unwrap();
+        let actual = text(&shared.config.telegram, Phase::Waiting, 0);
+        assert_eq!(handle.state.lock().await.last_text, actual);
+        handle.phase(Phase::Running);
+        let (ready, waiting) = tokio::sync::oneshot::channel();
+        let state = handle.state.clone();
+        tokio::time::pause();
+        let edit = tokio::spawn(async move {
+            let mut a = state.lock().await;
+            let _ = ready.send(());
+            a.tick().await;
+        });
+        waiting.await.unwrap();
+        handle.phase(Phase::Paused);
+        tokio::time::resume();
+        edit.await.unwrap();
+        let edited = text(&shared.config.telegram, Phase::Paused, 1);
+        assert_eq!(handle.state.lock().await.last_text, edited);
+        handle.stop().await;
+        let calls = server.join().unwrap();
+        assert_eq!(calls[2].1["text"], actual);
+        assert_eq!(calls[3].1["text"], edited);
+        assert!(
+            !calls[2..4]
+                .iter()
+                .any(|call| call.1["text"].as_str().unwrap().contains("работаю"))
+        );
+        assert!(calls[4].0.contains("/deleteMessage "));
     }
 }
