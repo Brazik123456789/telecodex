@@ -258,7 +258,13 @@ pub(super) async fn callback(app: &App, message: &Message, user: i64, data: &str
         .and_then(|i| set.request.questions[index].options.as_ref()?.get(i))
         .map(|o| o.label.clone());
     if let Some(value) = value {
-        accept(app, message, set, index, value).await?;
+        let retained = app.shared.config.telegram.question_retention_v1;
+        let value = if retained {
+            value.trim().to_string()
+        } else {
+            value
+        };
+        accept(app, message, set, index, value, retained).await?;
     }
     Ok(true)
 }
@@ -327,7 +333,7 @@ pub(super) async fn text(
     }
     if app.shared.config.telegram.trusted_broker
         && !proof.is_some_and(|p| {
-            p.schema == 2
+            (p.schema == 2 || (p.schema == 3 && app.shared.config.telegram.question_retention_v1))
                 && p.request_key == token
                 && p.question_id == set.items[index].id
                 && p.message_id == reply.message_id
@@ -342,7 +348,15 @@ pub(super) async fn text(
         .await?;
         return Ok(true);
     }
-    accept(app, message, set, index, text.to_string()).await?;
+    accept(
+        app,
+        message,
+        set,
+        index,
+        text.to_string(),
+        proof.is_some_and(|p| p.schema == 3),
+    )
+    .await?;
     Ok(true)
 }
 
@@ -352,6 +366,7 @@ async fn accept(
     set: QuestionSet,
     index: usize,
     value: String,
+    retained: bool,
 ) -> Result<()> {
     let shared = &app.shared;
     let stopping = {
@@ -365,7 +380,53 @@ async fn accept(
         notice(shared, message, "Работа остановлена. Ответ не передан.").await?;
         return Ok(());
     }
-    if set.revoked || !shared.store.question_scope_current(&set)? {
+    let update = HUMAN_UPDATE_ID
+        .try_with(|id| *id)
+        .context("question answer requires durable ingress")?;
+    if set.revoked {
+        notice(shared, message, "Вопрос отменён. Ответ не передан.").await?;
+        return Ok(());
+    }
+    if retained {
+        if !shared.config.telegram.question_retention_v1 {
+            bail!("retention reply requires explicit opt-in");
+        }
+        // No local answer mutation precedes the independently checked fresh grant.
+        if shared.store.retention_origin(&set, index).is_err() {
+            notice(
+                shared,
+                message,
+                "Привязка вопроса изменена или не подтверждена. Ответ удержан.",
+            )
+            .await?;
+            return Ok(());
+        }
+        if super::question_retention::enqueue(
+            shared,
+            &set,
+            index,
+            update,
+            &value,
+            crate::question_retention::DispatchKind::Start,
+        )
+        .await
+        .is_err()
+        {
+            // The private request can only create/read a grant, never dispatch.
+            // No native answer mutation or provider write has occurred here.
+            notice(
+                shared,
+                message,
+                "Подтверждение ответа недоступно. Ответ удержан; проверьте /status.",
+            )
+            .await?;
+            return Ok(());
+        }
+    }
+    if set.revoked
+        || !(shared.store.question_scope_current(&set)?
+            || (retained && shared.store.retention_scope_current(&set)?))
+    {
         notice(
             shared,
             message,
@@ -378,7 +439,9 @@ async fn accept(
     let open = live
         .get(&set.token)
         .is_some_and(|p| !p.closed.is_cancelled() && !p.responder.is_closed());
-    let (late_allowed, _) = shared.store.question_late_state(&set)?;
+    let (late_allowed, _) = shared
+        .store
+        .question_late_state_with_retention(&set, shared.config.telegram.question_retention_v1)?;
     if !open && !late_allowed {
         drop(live);
         notice(
@@ -389,9 +452,6 @@ async fn accept(
         .await?;
         return Ok(());
     }
-    let update = HUMAN_UPDATE_ID
-        .try_with(|id| *id)
-        .context("question answer requires durable ingress")?;
     if !shared
         .store
         .admit_question_v2_answer(&set, index, update, &value, open)?
@@ -445,10 +505,24 @@ async fn accept(
         current.items[index].revision,
         value
     );
+    if retained {
+        prompt = format!(
+            "Late answer to a completed Codex question. Continue in this same logical conversation.\nQuestion {}: {}\nAnswer revision: {}\nUser answer: {}",
+            index + 1,
+            q.question,
+            current.items[index].revision,
+            value
+        );
+    }
     for saved in shared.store.saved_question_answers(&current)? {
         if saved.index != index {
             let q = &set.request.questions[saved.index];
-            prompt.push_str(&format!("\nPreviously saved local answer (not sent to the closed RPC): question {}: {}\nAnswer revision {}: {}",q.id,q.question,saved.revision,saved.answer.unwrap_or_default()));
+            let identity = if retained {
+                (saved.index + 1).to_string()
+            } else {
+                q.id.clone()
+            };
+            prompt.push_str(&format!("\nPreviously saved local answer (not sent to the closed RPC): question {}: {}\nAnswer revision {}: {}",identity,q.question,saved.revision,saved.answer.unwrap_or_default()));
         }
     }
     // Readiness notification bridges the normal queue→active gap without another worker.
@@ -457,7 +531,10 @@ async fn accept(
         let notified = shared.question_turn_changed.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        let (allowed, waiting) = shared.store.question_late_state(&set)?;
+        let (allowed, waiting) = shared.store.question_late_state_with_retention(
+            &set,
+            shared.config.telegram.question_retention_v1,
+        )?;
         if !allowed {
             notice(
                 shared,
@@ -482,7 +559,10 @@ async fn accept(
             shared.store.link_saved_question_answers(update)?;
             return Ok(());
         }
-        let (allowed, still_waiting) = shared.store.question_late_state(&set)?;
+        let (allowed, still_waiting) = shared.store.question_late_state_with_retention(
+            &set,
+            shared.config.telegram.question_retention_v1,
+        )?;
         if !allowed {
             continue;
         }

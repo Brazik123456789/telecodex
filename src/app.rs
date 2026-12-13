@@ -24,6 +24,7 @@ mod forum;
 mod icons;
 mod io;
 mod presentation;
+mod question_retention;
 mod questions;
 mod questions_v2;
 mod rename;
@@ -227,6 +228,9 @@ impl App {
         let me = telegram.get_me().await.context("telegram getMe failed")?;
         if config.telegram.questions_v2 && config.telegram.trusted_broker {
             telegram.require_question_protocol().await?;
+            if let Some(issuer) = config.telegram.retention_issuer()? {
+                telegram.require_question_retention(&issuer).await?;
+            }
         }
         let handy_model_dir = detect_handy_parakeet_model_dir();
         let session_defaults = SessionDefaults::from(&config.codex);
@@ -235,9 +239,11 @@ impl App {
             &config.startup_admin_ids,
             &session_defaults,
         )?;
+        question_retention::recover(&store, &telegram, &config.telegram).await?;
         activity::recover(&store, &telegram).await?;
         let codex = CodexRunner::new(config.codex.binary.clone())
-            .with_shared_app_server(config.codex.shared_app_server);
+            .with_shared_app_server(config.codex.shared_app_server)
+            .with_question_retention(config.telegram.question_retention_v1);
         let service_user_id = config.startup_admin_ids.first().copied().unwrap_or(0);
 
         Ok(Self {
@@ -1780,7 +1786,7 @@ impl App {
     ) -> Result<crate::models::SessionRecord> {
         self.shared
             .store
-            .set_session_codex_thread(session.key, &summary.id)?;
+            .attach_session_codex_thread(session.key, &summary.id)?;
         if !session_title_is_present(session) {
             self.shared.store.set_session_title(
                 session.key,
@@ -1889,6 +1895,7 @@ impl App {
             .sender
             .send(CodexSteerRequest {
                 text: text.to_string(),
+                question_update_id: update_id,
                 response: response_tx,
             })
             .is_err()

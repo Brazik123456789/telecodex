@@ -30,6 +30,11 @@ pub struct TelegramConfig {
     /// Opt-in durable per-question messages and known-complete late answers.
     #[serde(default)]
     pub questions_v2: bool,
+    #[serde(default)]
+    pub question_retention_v1: bool,
+    pub question_retention_issuer_installation: Option<String>,
+    pub question_retention_issuer_worker: Option<String>,
+    pub question_retention_issuer_provider: Option<String>,
     /// Opt-in for a separately qualified transport with scoped deletion support.
     #[serde(default)]
     pub activity_indicator: bool,
@@ -157,6 +162,7 @@ impl Config {
 
     fn validate(&mut self) -> Result<()> {
         self.telegram.validate_broker_endpoint()?;
+        self.telegram.retention_issuer()?;
         if !self.codex.default_cwd.is_absolute() {
             bail!("codex.default_cwd must be an absolute path");
         }
@@ -591,6 +597,23 @@ mod tests {
 mod broker_config_tests {
     use super::*;
     #[test]
+    fn question_retention_is_default_off_and_requires_pinned_private_configuration() {
+        let legacy: TelegramConfig = toml::from_str("questions_v2=true").unwrap();
+        assert!(legacy.retention_issuer().unwrap().is_none());
+        for config in [
+            "question_retention_v1=true",
+            "question_retention_v1=true\nquestions_v2=true\ntrusted_broker=true",
+        ] {
+            let value: TelegramConfig = toml::from_str(config).unwrap();
+            assert!(value.retention_issuer().is_err());
+        }
+        let value:TelegramConfig=toml::from_str("question_retention_v1=true\nquestions_v2=true\ntrusted_broker=true\nquestion_retention_issuer_installation='fixture'\nquestion_retention_issuer_worker='own-worker'\nquestion_retention_issuer_provider='codex'").unwrap();
+        assert_eq!(
+            value.retention_issuer().unwrap().unwrap().worker,
+            "own-worker"
+        );
+    }
+    #[test]
     fn trusted_broker_requires_an_explicit_loopback_endpoint() {
         for endpoint in [
             "https://api.telegram.org",
@@ -612,5 +635,34 @@ mod broker_config_tests {
         let config: TelegramConfig = toml::from_str("api_base='https://api.telegram.org'").unwrap();
         assert!(!config.trusted_broker);
         config.validate_broker_endpoint().unwrap();
+    }
+}
+
+impl TelegramConfig {
+    pub fn retention_issuer(&self) -> Result<Option<crate::question_retention::Issuer>> {
+        if !self.question_retention_v1 {
+            return Ok(None);
+        }
+        if !self.trusted_broker || !self.questions_v2 {
+            bail!("question_retention_v1 requires trusted_broker and questions_v2");
+        }
+        let installation = self
+            .question_retention_issuer_installation
+            .clone()
+            .filter(|v| !v.is_empty() && v.len() <= 256)
+            .context("retention issuer installation must be pinned")?;
+        let worker = self
+            .question_retention_issuer_worker
+            .clone()
+            .filter(|v| !v.is_empty() && v.len() <= 256)
+            .context("retention issuer worker must be pinned")?;
+        if self.question_retention_issuer_provider.as_deref() != Some("codex") {
+            bail!("retention issuer provider must be pinned to codex");
+        }
+        Ok(Some(crate::question_retention::Issuer {
+            installation,
+            worker,
+            provider: "codex".into(),
+        }))
     }
 }

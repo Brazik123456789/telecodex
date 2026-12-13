@@ -88,6 +88,27 @@ impl TelegramClient {
         Ok(())
     }
 
+    pub async fn require_question_retention(
+        &self,
+        issuer: &crate::question_retention::Issuer,
+    ) -> Result<()> {
+        let value: serde_json::Value = self
+            .post::<(), serde_json::Value>("brazikaiQuestionCapabilities", None)
+            .await?;
+        let expected = serde_json::json!({"schema":1,"staged_enqueue":true,"control_validity":1,"qualified_shim_recheck":true,"issuer":issuer});
+        if value.get("question_retention") != Some(&expected) {
+            bail!("broker does not support pinned question retention protocol v1");
+        }
+        Ok(())
+    }
+    pub async fn question_retention<T: Serialize, R: serde::de::DeserializeOwned>(
+        &self,
+        request: &T,
+    ) -> Result<R> {
+        self.post("brazikaiQuestionRetentionProof", Some(request))
+            .await
+    }
+
     pub async fn get_updates(&self, offset: Option<i64>, timeout: u32) -> Result<Vec<Update>> {
         #[derive(Serialize)]
         struct Payload {
@@ -1828,6 +1849,34 @@ pub(crate) mod tests {
                 .nth(1)
                 .is_some_and(|p| p.ends_with("/brazikaiQuestionCapabilities"))
         }));
+    }
+
+    #[tokio::test]
+    async fn retention_handshake_requires_explicit_pinned_issuer() {
+        let issuer = crate::question_retention::Issuer {
+            installation: "fixture".into(),
+            worker: "own-worker".into(),
+            provider: "codex".into(),
+        };
+        let supported = serde_json::json!({"schema":1,"staged_enqueue":true,"control_validity":1,"qualified_shim_recheck":true,"issuer":issuer});
+        let mut other = supported.clone();
+        other["issuer"]["worker"] = serde_json::json!("other-worker");
+        let (base, server) = serve_api(vec![
+            (200, serde_json::json!({"ok":true,"result":{"schema":2}})),
+            (
+                200,
+                serde_json::json!({"ok":true,"result":{"question_retention":other}}),
+            ),
+            (
+                200,
+                serde_json::json!({"ok":true,"result":{"question_retention":supported}}),
+            ),
+        ]);
+        let client = TelegramClient::new("synthetic".into(), base);
+        assert!(client.require_question_retention(&issuer).await.is_err());
+        assert!(client.require_question_retention(&issuer).await.is_err());
+        client.require_question_retention(&issuer).await.unwrap();
+        server.join().unwrap();
     }
 
     #[test]
