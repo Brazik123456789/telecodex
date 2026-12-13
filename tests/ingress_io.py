@@ -25,6 +25,121 @@ import time
 BINARY = str(pathlib.Path(sys.argv[1]).resolve())
 
 
+def inject_missing_binding(db_path, *, timeout=8, clock=time.monotonic,
+                           wait=None):
+    """Inject only after the first command and its exact session are durable.
+
+    Release the write transaction between probes so native ingress can make
+    progress. The successful readiness check and injection share one transaction.
+    Clock/wait injection makes the asynchronous precondition deterministic in
+    regressions; the real fixture waits on state, never on a guessed startup delay.
+    """
+    wait = wait or threading.Event().wait
+    deadline = clock() + timeout
+    attempts, sessions, ingress, last_error = 0, [], [], None
+    while True:
+        remaining = deadline - clock()
+        if remaining <= 0:
+            raise AssertionError(
+                'missing_saved_binding readiness timeout: '
+                f'chat=100 topic=7 owner=100 first_update=1 attempts={attempts} '
+                f'sessions={sessions!r} ingress={ingress!r} sqlite={last_error!r}')
+        attempts += 1
+        db = None
+        try:
+            db = sqlite3.connect(pathlib.Path(db_path).resolve().as_uri() + '?mode=rw',
+                                 uri=True, timeout=min(.1, remaining))
+            db.execute('BEGIN IMMEDIATE')
+            sessions = db.execute(
+                'SELECT creator_user_id,busy FROM sessions '
+                'WHERE chat_id=100 AND thread_id=7').fetchall()
+            ingress = db.execute(
+                'SELECT status,turn_id FROM incoming_updates WHERE update_id=1').fetchall()
+            if sessions == [(100, 0)] and ingress == [('handled', None)]:
+                changed = db.execute(
+                    "UPDATE sessions SET codex_thread_id='missing-native-context',"
+                    'force_fresh_thread=0 WHERE chat_id=100 AND thread_id=7 '
+                    'AND creator_user_id=100 AND busy=0').rowcount
+                assert changed == 1, ('missing_saved_binding injection rowcount', changed)
+                db.commit()
+                return changed
+            db.rollback()
+        except sqlite3.OperationalError as error:
+            # Contention is transient; schema/SQL errors are fixture defects.
+            if 'locked' not in str(error).lower():
+                raise
+            last_error = str(error)
+        finally:
+            if db is not None:
+                db.close()
+        remaining = deadline - clock()
+        if remaining > 0:
+            wait(min(.02, remaining))
+
+
+def missing_binding_barrier_probe():
+    """Real SQLite, deterministic delayed admission and never-arrives timeout."""
+    with tempfile.TemporaryDirectory(prefix='telecodex-ingress-barrier-') as name:
+        path = pathlib.Path(name) / 'state.sqlite'
+        with sqlite3.connect(path) as db:
+            db.executescript("""
+                CREATE TABLE sessions(chat_id INTEGER,thread_id INTEGER,
+                    creator_user_id INTEGER,busy INTEGER,codex_thread_id TEXT,
+                    force_fresh_thread INTEGER,UNIQUE(chat_id,thread_id));
+                CREATE TABLE incoming_updates(update_id INTEGER PRIMARY KEY,
+                    status TEXT,turn_id INTEGER);
+                INSERT INTO incoming_updates VALUES(1,'processing',NULL);
+                INSERT INTO sessions VALUES(200,7,100,0,'other-chat',1);
+                INSERT INTO sessions VALUES(100,8,100,0,'other-topic',1);
+            """)
+            # Reproduce the old poll2 failure before the asynchronous row exists.
+            changed = db.execute(
+                "UPDATE sessions SET codex_thread_id='missing-native-context',"
+                'force_fresh_thread=0 WHERE chat_id=100 AND thread_id=7').rowcount
+            assert changed == 0
+        ticks, probes = [0.0], []
+        def delayed_admission(interval):
+            probes.append(interval)
+            # This writer succeeds only if the probe released its transaction.
+            with sqlite3.connect(path, timeout=0) as db:
+                if len(probes) == 1:
+                    db.execute("INSERT INTO sessions VALUES(100,7,100,0,'initial',1)")
+                else:
+                    assert db.execute('SELECT codex_thread_id,force_fresh_thread '
+                                      'FROM sessions WHERE chat_id=100 AND thread_id=7').fetchone() == ('initial', 1)
+                    db.execute("UPDATE incoming_updates SET status='handled' WHERE update_id=1")
+            ticks[0] += interval
+        assert inject_missing_binding(path, timeout=.2, clock=lambda: ticks[0],
+                                      wait=delayed_admission) == 1
+        assert len(probes) == 2, probes
+        with sqlite3.connect(path) as db:
+            assert db.execute('SELECT codex_thread_id,force_fresh_thread FROM sessions '
+                              'WHERE chat_id=100 AND thread_id=7').fetchone() == ('missing-native-context', 0)
+            assert db.execute('SELECT codex_thread_id FROM sessions '
+                              'WHERE chat_id=200 OR thread_id=8 ORDER BY chat_id').fetchall() == [('other-topic',), ('other-chat',)]
+            db.execute('DELETE FROM sessions WHERE chat_id=100 AND thread_id=7')
+        ticks, probes = [0.0], []
+        def never_arrives(interval):
+            probes.append(interval)
+            ticks[0] += interval
+        try:
+            inject_missing_binding(path, timeout=.05, clock=lambda: ticks[0],
+                                   wait=never_arrives)
+            raise AssertionError('missing target incorrectly passed the barrier')
+        except AssertionError as error:
+            assert 'readiness timeout' in str(error), error
+            assert 'sessions=[]' in str(error) and "('handled', None)" in str(error), error
+        assert len(probes) == 3 and ticks[0] == .05, (probes, ticks)
+        with sqlite3.connect(path) as db:
+            assert db.execute('SELECT count(*) FROM sessions WHERE chat_id=100 AND thread_id=7').fetchone() == (0,)
+            assert db.execute("SELECT count(*) FROM sessions WHERE codex_thread_id='missing-native-context'").fetchone() == (0,)
+    print(json.dumps({'scenario':'missing_binding_barrier',
+                      'old_rowcount_zero_reproduced':True,
+                      'delayed_session_and_ack_waited':True,
+                      'never_arrives_failed_bounded':True,
+                      'other_scopes_unchanged':True}), flush=True)
+
+
 def token_probe():
     with tempfile.TemporaryDirectory(prefix='telecodex-review-token-') as name:
         root = pathlib.Path(name)
@@ -331,9 +446,8 @@ while True:
                         result = [batch_update()]  # Identical virtual update replay before offset acknowledgement.
                     elif poll == 2 and not retain_commentary:
                         if missing_binding:
-                            with sqlite3.connect(root / 'state.sqlite') as db:
-                                changed = db.execute("UPDATE sessions SET codex_thread_id='missing-native-context',force_fresh_thread=0 WHERE chat_id=100 AND thread_id=7").rowcount
-                                assert changed == 1
+                            changed = inject_missing_binding(root / 'state.sqlite')
+                            assert changed == 1
                         else:
                             started.wait(12)
                         if stalled_steer:
@@ -522,6 +636,7 @@ import_desktop_history=false
                 assert sessions == [('missing-native-context',)], sessions
                 assert threads == ['thread/resume'], threads
                 assert starts == [], starts
+                assert steers == [], steers
             else:
                 assert rows[0][1] == 'undetermined', rows
                 assert rows[1][2] == rows[0][2] and rows[1][2] is not None, rows
@@ -543,6 +658,7 @@ import_desktop_history=false
 
 
 if __name__ == '__main__':
+    missing_binding_barrier_probe()
     if len(sys.argv) > 2:
         for mode in sys.argv[2:]:
             scenario(mode)
