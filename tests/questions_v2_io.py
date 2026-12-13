@@ -125,6 +125,9 @@ def run(binary, mode):
         j.wait(lambda:all(j.controls(i) for i in (1,2,3)))
         controls=[j.controls(i) for i in (1,2,3)]
         assert len({c[0]['message_id'] for c in controls})==3
+        # controls() observes the HTTP handler before its response is consumed.
+        # Native receipt persistence is a later boundary, not implied by the three requests.
+        j.wait(lambda:j.row('SELECT COUNT(*) FROM question_items_v2 WHERE delivery="received"')==[(3,)])
         assert j.row('SELECT COUNT(*) FROM question_items_v2 WHERE delivery="received"')==[(3,)]
         for _,payload in controls:
             assert payload['text'].startswith('<b>Вопрос от Codex</b>\n<i>Дайте ответ')
