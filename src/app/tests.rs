@@ -83,6 +83,7 @@ fn sample_config(db_path: PathBuf, default_cwd: PathBuf) -> Config {
         telegram: crate::config::TelegramConfig {
             questions_v2: false,
             activity_indicator: false,
+            activity_send_v1: false,
             activity_provider: Default::default(),
             activity_host: Default::default(),
             trusted_broker: false,

@@ -171,7 +171,14 @@ impl Activity {
             };
             if matches!(tokio::time::timeout(IO_DEADLINE, cleanup).await, Ok(true)) {
                 self.message = None;
-                let _ = self.shared.store.activity_clear(self.turn_id);
+                if self.shared.config.telegram.activity_send_v1 {
+                    let _ =
+                        self.shared
+                            .store
+                            .retire_activity_anchor(self.turn_id, self.key, message);
+                } else {
+                    let _ = self.shared.store.activity_clear(self.turn_id);
+                }
             }
         }
     }
@@ -203,6 +210,16 @@ impl Activity {
                 self.disabled = true;
                 return;
             }
+            if self.shared.config.telegram.activity_send_v1
+                && self
+                    .shared
+                    .store
+                    .retire_activity_anchor(self.turn_id, self.key, message)
+                    .is_err()
+            {
+                self.disabled = true;
+                return;
+            }
             self.message = None;
         }
         let frame = self.frame;
@@ -214,6 +231,7 @@ impl Activity {
         let phase = self.phase.clone();
         let config = &self.shared.config.telegram;
         let mut sent_text = None;
+        let mut send_proof = None;
         let mut prepare_text = |target: &mut String| -> Result<()> {
             let current = *phase.lock().expect("activity phase mutex poisoned");
             anyhow::ensure!(current != Phase::Stopped, "activity stopped before HTTP");
@@ -234,21 +252,34 @@ impl Activity {
             let shared = self.shared.clone();
             let turn_id = self.turn_id;
             let key = self.key;
-            self.shared
-                .telegram
-                .send_activity_message(
-                    SendMessage::html(
-                        key.chat_id,
-                        Some(key.thread_id).filter(|id| *id != 0),
-                        preview,
-                    ),
-                    &self.cancel,
-                    |request| {
+            let request = SendMessage::html(
+                key.chat_id,
+                Some(key.thread_id).filter(|id| *id != 0),
+                preview,
+            );
+            if config.activity_send_v1 {
+                self.shared
+                    .telegram
+                    .send_qualified_activity_message(request, &self.cancel, |request| {
+                        prepare_text(&mut request.text)?;
+                        let proof = shared.store.begin_activity_send(
+                            turn_id,
+                            key,
+                            &crate::activity_send::payload_sha256(request)?,
+                        )?;
+                        send_proof = Some(proof.clone());
+                        Ok(proof)
+                    })
+                    .await
+            } else {
+                self.shared
+                    .telegram
+                    .send_activity_message(request, &self.cancel, |request| {
                         prepare_text(&mut request.text)?;
                         shared.store.activity_intent(turn_id, key)
-                    },
-                )
-                .await
+                    })
+                    .await
+            }
         };
         match result {
             Ok(message) => {
@@ -256,41 +287,66 @@ impl Activity {
                     || message.chat.id != self.key.chat_id
                     || message.message_thread_id.unwrap_or(0) != self.key.thread_id
                 {
+                    if let Some(proof) = &send_proof {
+                        let _ = self.shared.store.activity_send_outcome(proof, "unknown");
+                    }
                     self.disabled = true;
                     return;
                 }
                 if self.message.is_none() {
+                    let received = if let Some(proof) = &send_proof {
+                        self.shared.store.activity_send_receipt(proof, &message)
+                    } else {
+                        self.shared
+                            .store
+                            .activity_receipt(self.turn_id, message.message_id)
+                    };
+                    if received.is_err() {
+                        if let Some(proof) = &send_proof {
+                            let _ = self.shared.store.activity_send_outcome(proof, "unknown");
+                        }
+                        self.disabled = true;
+                        return;
+                    }
                     self.message = Some(message.message_id);
                     self.anchor_at = Instant::now();
-                    if self
-                        .shared
-                        .store
-                        .activity_receipt(self.turn_id, message.message_id)
-                        .is_err()
-                    {
-                        self.disabled = true;
-                    }
                 }
                 self.last_text = sent_text.expect("HTTP follows activity preparation");
             }
             Err(ActivityOutboundError::Dispatched(error))
-                if super::support::is_message_not_modified(&error) =>
+                if self.message.is_some() && super::support::is_message_not_modified(&error) =>
             {
                 self.last_text = sent_text.expect("HTTP follows activity preparation");
             }
             Err(ActivityOutboundError::Dispatched(error)) => {
                 if let Some(seconds) = super::support::telegram_retry_after(&error) {
+                    if let Some(proof) = &send_proof {
+                        if self
+                            .shared
+                            .store
+                            .activity_send_outcome(proof, "rejected")
+                            .is_err()
+                        {
+                            self.disabled = true;
+                            return;
+                        }
+                    }
                     self.backoff = Some(
                         Instant::now() + Duration::from_secs(seconds.saturating_add(1).min(3600)),
                     );
                 } else {
                     // Unknown send outcome must never cause another send.
+                    if let Some(proof) = &send_proof {
+                        let _ = self.shared.store.activity_send_outcome(proof, "unknown");
+                    }
                     self.disabled = true;
                 }
             }
             Err(ActivityOutboundError::NotDispatched(error)) => {
                 tracing::debug!("activity not dispatched: {error:#}");
-                if self.message.is_none() {
+                if let Some(proof) = &send_proof {
+                    let _ = self.shared.store.activity_send_outcome(proof, "aborted");
+                } else if self.message.is_none() && !config.activity_send_v1 {
                     let _ = self.shared.store.activity_clear(self.turn_id);
                 }
                 self.disabled = true;
@@ -386,17 +442,55 @@ mod tests {
         (200, serde_json::json!({"ok":true,"result":true}))
     }
     async fn fixture(
+        replies: Vec<(u16, serde_json::Value)>,
+    ) -> (
+        Activity,
+        tempfile::TempDir,
+        std::thread::JoinHandle<Vec<(String, serde_json::Value)>>,
+    ) {
+        fixture_protocol(replies, false).await
+    }
+    async fn fixture_protocol(
         mut replies: Vec<(u16, serde_json::Value)>,
+        qualified: bool,
     ) -> (
         Activity,
         tempfile::TempDir,
         std::thread::JoinHandle<Vec<(String, serde_json::Value)>>,
     ) {
         replies.insert(0,(200,serde_json::json!({"ok":true,"result":{"id":123,"is_bot":true,"first_name":"Fixture"}})));
+        if qualified {
+            replies.insert(1,(200,serde_json::json!({"ok":true,"result":{"protocol":"brazikai-activity","schema":1,"activity_send_v1":true,"native_op_proof":true,"cosmetic_ledger":true}})));
+        }
         let (api, server) = crate::telegram::tests::serve_api(replies);
         let dir = tempfile::tempdir().unwrap();
-        let config: Config = toml::from_str(&format!("db_path='{}'\n[telegram]\nbot_token='synthetic'\napi_base='{api}'\nactivity_indicator=true\n[codex]\ndefault_cwd='{}'\n",dir.path().join("db").display(),dir.path().display())).unwrap();
+        let config: Config = toml::from_str(&format!("db_path='{}'\n[telegram]\nbot_token='synthetic'\napi_base='{api}'\nactivity_indicator=true\ntrusted_broker={qualified}\nactivity_send_v1={qualified}\n[codex]\ndefault_cwd='{}'\n",dir.path().join("db").display(),dir.path().display())).unwrap();
         let app = App::bootstrap(config).await.unwrap();
+        let turn_id = if qualified {
+            let key = SessionKey::new(1, Some(2));
+            let session = app
+                .shared
+                .store
+                .ensure_session(key, 100, &app.shared.session_defaults)
+                .unwrap();
+            app.shared
+                .store
+                .record_turn_started(
+                    session.id,
+                    &TurnRequest {
+                        session_key: key,
+                        from_user_id: 100,
+                        prompt: "synthetic input".into(),
+                        runtime_instructions: None,
+                        attachments: vec![],
+                        review_mode: None,
+                        override_search_mode: None,
+                    },
+                )
+                .unwrap()
+        } else {
+            71
+        };
         (
             Activity {
                 shared: app.shared,
@@ -404,7 +498,7 @@ mod tests {
                     chat_id: 1,
                     thread_id: 2,
                 },
-                turn_id: 71,
+                turn_id,
                 message: None,
                 phase: Arc::new(StdMutex::new(Phase::Running)),
                 cancel: CancellationToken::new(),
@@ -418,6 +512,167 @@ mod tests {
             dir,
             server,
         )
+    }
+
+    fn send_ops(activity: &Activity) -> Vec<(String, String, Option<i64>)> {
+        let db = rusqlite::Connection::open_with_flags(
+            &activity.shared.config.db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let mut statement = db
+            .prepare("SELECT op_id,state,message_id FROM activity_send_ops ORDER BY rowid")
+            .unwrap();
+        statement
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+    async fn final_message(a: &Activity) {
+        a.shared
+            .telegram
+            .send_message(SendMessage::html(1, Some(2), "Useful final answer".into()))
+            .await
+            .unwrap();
+    }
+    #[tokio::test]
+    async fn qualified_activity_send_hash_receipt_and_private_fields_do_not_escape_to_final() {
+        let (mut a, _dir, server) = fixture_protocol(
+            vec![delivered(11), delivered(11), deleted(), delivered(12)],
+            true,
+        )
+        .await;
+        a.phase(Phase::Preparing);
+        a.tick().await;
+        assert_eq!(send_ops(&a)[0].1, "known");
+        a.phase(Phase::Waiting);
+        a.tick().await;
+        a.stop().await;
+        assert!(a.shared.store.activity_messages().unwrap().is_empty());
+        assert_eq!(send_ops(&a)[0].2, Some(11));
+        final_message(&a).await;
+        let requests = server.join().unwrap();
+        let body = &requests[2].1;
+        let proof = &body["brazikai_activity"];
+        assert_eq!(proof["schema"], 1);
+        assert_eq!(proof["turn_id"], a.turn_id);
+        let mut public = body.clone();
+        public.as_object_mut().unwrap().remove("brazikai_activity");
+        assert_eq!(
+            proof["payload_sha256"],
+            crate::activity_send::payload_sha256(&public).unwrap()
+        );
+        assert!(
+            requests[3..]
+                .iter()
+                .all(|(_, body)| body.get("brazikai_activity").is_none())
+        );
+        assert_eq!(requests.last().unwrap().1["text"], "Useful final answer");
+    }
+    #[tokio::test]
+    async fn qualified_activity_initial_unknown_is_durable_without_resend_and_final_is_independent()
+    {
+        let failure = (
+            502,
+            serde_json::json!({"ok":false,"description":"synthetic response lost"}),
+        );
+        let (mut a, _dir, server) = fixture_protocol(vec![failure, delivered(12)], true).await;
+        a.tick().await;
+        a.tick().await;
+        assert!(a.disabled);
+        assert_eq!(send_ops(&a).len(), 1);
+        assert_eq!(send_ops(&a)[0].1, "unknown");
+        recover(&a.shared.store, &a.shared.telegram).await.unwrap();
+        assert!(a.shared.store.activity_messages().unwrap().is_empty());
+        assert_eq!(send_ops(&a)[0].1, "unknown");
+        assert!(
+            a.shared
+                .store
+                .begin_activity_send(a.turn_id, a.key, &"a".repeat(64))
+                .is_err()
+        );
+        final_message(&a).await;
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests.last().unwrap().1["text"], "Useful final answer");
+    }
+    #[tokio::test]
+    async fn qualified_activity_invalid_scoped_receipt_stays_unknown_and_cannot_bind_message_id() {
+        let invalid = (
+            200,
+            serde_json::json!({"ok":true,"result":{"message_id":11,"chat":{"id":1,"type":"private"},"message_thread_id":3}}),
+        );
+        let (mut a, _dir, server) = fixture_protocol(vec![invalid, delivered(12)], true).await;
+        a.tick().await;
+        a.tick().await;
+        assert!(a.disabled);
+        assert!(a.message.is_none());
+        assert_eq!(send_ops(&a)[0].1, "unknown");
+        assert_eq!(send_ops(&a)[0].2, None);
+        final_message(&a).await;
+        assert_eq!(server.join().unwrap().len(), 4);
+    }
+    #[tokio::test]
+    async fn qualified_activity_reanchor_unknown_keeps_both_ops_and_does_not_send_another_replacement()
+     {
+        let failure = (
+            502,
+            serde_json::json!({"ok":false,"description":"synthetic uncertain replacement"}),
+        );
+        let (mut a, _dir, server) =
+            fixture_protocol(vec![delivered(11), deleted(), failure, delivered(12)], true).await;
+        a.tick().await;
+        a.shared.store.activity_dirty(a.key).unwrap();
+        a.anchor_at = Instant::now() - REANCHOR;
+        a.tick().await;
+        a.tick().await;
+        a.stop().await;
+        let ops = send_ops(&a);
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[0].1, "known");
+        assert_eq!(ops[1].1, "unknown");
+        assert_ne!(ops[0].0, ops[1].0);
+        assert!(
+            a.shared
+                .store
+                .begin_activity_send(a.turn_id, a.key, &"a".repeat(64))
+                .is_err()
+        );
+        final_message(&a).await;
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 6);
+        let sends: Vec<_> = requests
+            .iter()
+            .filter(|(_, body)| body.get("brazikai_activity").is_some())
+            .collect();
+        assert_eq!(sends.len(), 2);
+        assert_ne!(
+            sends[0].1["brazikai_activity"]["op_id"],
+            sends[1].1["brazikai_activity"]["op_id"]
+        );
+        assert_eq!(requests.last().unwrap().1["text"], "Useful final answer");
+    }
+    #[tokio::test]
+    async fn qualified_activity_explicit_rate_rejection_has_a_fresh_op_only_after_existing_backoff()
+    {
+        let rejection = (
+            429,
+            serde_json::json!({"ok":false,"description":"synthetic retry_after","parameters":{"retry_after":0}}),
+        );
+        let (mut a, _dir, server) =
+            fixture_protocol(vec![rejection, delivered(11), deleted()], true).await;
+        a.tick().await;
+        assert_eq!(send_ops(&a)[0].1, "rejected");
+        assert!(!a.disabled);
+        a.backoff = None;
+        a.tick().await;
+        let ops = send_ops(&a);
+        assert_eq!(ops.len(), 2);
+        assert_ne!(ops[0].0, ops[1].0);
+        assert_eq!(ops[1].1, "known");
+        a.stop().await;
+        assert_eq!(server.join().unwrap().len(), 5);
     }
 
     #[tokio::test]

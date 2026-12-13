@@ -2,7 +2,10 @@ use std::{
     collections::{HashMap, VecDeque},
     error::Error,
     fmt,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -20,6 +23,7 @@ pub struct TelegramClient {
     token: String,
     api_base: String,
     outbound: Arc<OutboundRateLimiter>,
+    activity_send_v1: Arc<AtomicBool>,
 }
 
 const TELEGRAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -60,6 +64,7 @@ impl TelegramClient {
             token,
             api_base: api_base.trim_end_matches('/').to_string(),
             outbound: Arc::new(OutboundRateLimiter::default()),
+            activity_send_v1: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -85,6 +90,23 @@ impl TelegramClient {
         {
             bail!("broker does not support question protocol v2");
         }
+        Ok(())
+    }
+
+    pub async fn require_activity_send_protocol(&self) -> Result<()> {
+        self.activity_send_v1.store(false, Ordering::SeqCst);
+        let cap: serde_json::Value = self
+            .post::<(), serde_json::Value>("brazikaiActivityCapabilities", None)
+            .await?;
+        anyhow::ensure!(
+            cap.get("protocol").and_then(|v| v.as_str()) == Some("brazikai-activity")
+                && cap.get("schema").and_then(|v| v.as_u64()) == Some(1)
+                && ["activity_send_v1", "native_op_proof", "cosmetic_ledger"]
+                    .iter()
+                    .all(|key| cap.get(key).and_then(|v| v.as_bool()) == Some(true)),
+            "broker does not support qualified activity send v1"
+        );
+        self.activity_send_v1.store(true, Ordering::SeqCst);
         Ok(())
     }
 
@@ -467,6 +489,52 @@ impl TelegramClient {
                     request.chat_id == chat && request.message_thread_id == topic,
                     "activity scope changed before HTTP"
                 );
+                Ok(())
+            },
+            ActivityRequestBudget::DEFAULT,
+        )
+        .await
+    }
+
+    pub(crate) async fn send_qualified_activity_message(
+        &self,
+        request: SendMessage,
+        cancel: &CancellationToken,
+        before_write: impl FnOnce(&mut SendMessage) -> Result<crate::activity_send::ActivitySendProof>,
+    ) -> std::result::Result<Message, ActivityOutboundError> {
+        if !self.activity_send_v1.load(Ordering::SeqCst) {
+            return Err(ActivityOutboundError::NotDispatched(anyhow::anyhow!(
+                "activity send protocol not negotiated"
+            )));
+        }
+        #[derive(Serialize)]
+        struct QualifiedSend {
+            #[serde(flatten)]
+            message: SendMessage,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            brazikai_activity: Option<crate::activity_send::ActivitySendProof>,
+        }
+        let chat = request.chat_id;
+        let topic = request.message_thread_id;
+        self.post_activity(
+            chat,
+            "sendMessage",
+            QualifiedSend {
+                message: request,
+                brazikai_activity: None,
+            },
+            cancel,
+            move |body| {
+                let proof = before_write(&mut body.message)?;
+                anyhow::ensure!(
+                    body.message.chat_id == chat
+                        && body.message.message_thread_id == topic
+                        && proof.schema == 1
+                        && proof.payload_sha256
+                            == crate::activity_send::payload_sha256(&body.message)?,
+                    "activity send scope or payload changed after intent"
+                );
+                body.brazikai_activity = Some(proof);
                 Ok(())
             },
             ActivityRequestBudget::DEFAULT,
@@ -1811,6 +1879,40 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn activity_send_protocol_requires_exact_capability_and_fails_closed_again() {
+        let valid = serde_json::json!({"ok":true,"result":{"protocol":"brazikai-activity","schema":1,"activity_send_v1":true,"native_op_proof":true,"cosmetic_ledger":true}});
+        let (base, server) = serve_api(vec![
+            (200, serde_json::json!({"ok":true,"result":true})),
+            (200, valid),
+            (200, serde_json::json!({"ok":true,"result":false})),
+        ]);
+        let client = TelegramClient::new("synthetic".into(), base);
+        assert!(client.require_activity_send_protocol().await.is_err());
+        assert!(!client.activity_send_v1.load(Ordering::SeqCst));
+        client.require_activity_send_protocol().await.unwrap();
+        assert!(client.activity_send_v1.load(Ordering::SeqCst));
+        assert!(client.require_activity_send_protocol().await.is_err());
+        let result = client
+            .send_qualified_activity_message(
+                SendMessage::html(-11, Some(7), "not sent".into()),
+                &CancellationToken::new(),
+                |_| panic!("no qualified callback before negotiation"),
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(ActivityOutboundError::NotDispatched(_))
+        ));
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests.iter().all(|(path, _)| {
+            path.split_whitespace()
+                .nth(1)
+                .is_some_and(|p| p.ends_with("/brazikaiActivityCapabilities"))
+        }));
+    }
+
+    #[tokio::test]
     async fn question_protocol_requires_explicit_broker_capability() {
         let (base, server) = serve_api(vec![
             (200, serde_json::json!({"ok":true,"result":true})),
@@ -1988,7 +2090,14 @@ mod activity_outbound_tests {
             .unwrap();
         assert_eq!(result.message_id, 12);
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(server.join().unwrap().len(), 2);
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests
+                .iter()
+                .all(|(_, body)| body.get("brazikai_activity").is_none()),
+            "legacy/direct requests never contain private activity proof"
+        );
     }
 
     #[tokio::test]

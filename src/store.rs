@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod questions;
 use std::{
     io,
@@ -65,8 +66,10 @@ impl Store {
         };
         store.init_schema()?;
         store.init_question_schema()?;
+        store.init_activity_send_schema()?;
         let stale_cutoff = stale_instance_cutoff();
         store.claim_instance_lock(&stale_cutoff)?;
+        store.recover_activity_send_ops()?;
         // A restart does not authorize replaying a partially dispatched turn.
         // Keep its input available and surface uncertainty for a human retry.
         {
@@ -805,9 +808,9 @@ impl Store {
         let now = now_string();
         let conn = self.conn.lock().expect("store mutex poisoned");
         conn.execute(
-            "INSERT INTO turns(session_id, from_user_id, prompt, review_json, status, started_at, completed_at, assistant_text)
-             VALUES (?1, ?2, ?3, ?4, 'running', ?5, NULL, NULL)",
-            params![session_id, request.from_user_id, request.prompt, review_json, now],
+            "INSERT INTO turns(session_id, from_user_id, prompt, review_json, status, started_at, completed_at, assistant_text, instance_id)
+             VALUES (?1, ?2, ?3, ?4, 'running', ?5, NULL, NULL, ?6)",
+            params![session_id, request.from_user_id, request.prompt, review_json, now, self.instance_id],
         )?;
         Ok(conn.last_insert_rowid())
     }
@@ -934,7 +937,7 @@ impl Store {
     pub fn activity_intent(&self, turn_id: i64, key: SessionKey) -> Result<()> {
         self.conn.lock().expect("store mutex poisoned").execute(
             "INSERT INTO activity_messages(turn_id,chat_id,thread_id,state) VALUES (?1,?2,?3,'sending')
-             ON CONFLICT(turn_id) DO UPDATE SET message_id=NULL,dirty=0,state='sending'",
+             ON CONFLICT(turn_id) DO UPDATE SET message_id=NULL,dirty=0,state='sending',op_id=NULL",
             params![turn_id,key.chat_id,key.thread_id])?;
         Ok(())
     }
