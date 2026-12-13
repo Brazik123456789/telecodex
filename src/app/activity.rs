@@ -12,6 +12,8 @@ pub(super) enum Phase {
     Voice,
     Running,
     Waiting,
+    Paused,
+    Unknown,
     Stopped,
 }
 
@@ -85,7 +87,29 @@ impl Activity {
         self.phase = Phase::Stopped;
         // Cleanup is cosmetic. Keep the durable receipt on failure for startup recovery.
         if let Some(message) = self.message {
-            if delete(&self.shared.telegram, self.key.chat_id, message).await {
+            let cleanup = async {
+                if matches!(
+                    self.shared
+                        .telegram
+                        .delete_message(self.key.chat_id, message)
+                        .await,
+                    Ok(true)
+                ) {
+                    true
+                } else {
+                    let _ = self
+                        .shared
+                        .telegram
+                        .edit_message_text(EditMessageText::html(
+                            self.key.chat_id,
+                            message,
+                            text(&self.shared.config.telegram, Phase::Stopped, 0),
+                        ))
+                        .await;
+                    false
+                }
+            };
+            if matches!(tokio::time::timeout(IO_DEADLINE, cleanup).await, Ok(true)) {
                 self.message = None;
                 let _ = self.shared.store.activity_clear(self.turn_id);
             }
@@ -154,6 +178,13 @@ impl Activity {
         };
         match result {
             Ok(Ok(message)) => {
+                if message.message_id <= 0
+                    || message.chat.id != self.key.chat_id
+                    || message.message_thread_id.unwrap_or(0) != self.key.thread_id
+                {
+                    self.disabled = true;
+                    return;
+                }
                 if self.message.is_none() {
                     self.message = Some(message.message_id);
                     self.anchor_at = Instant::now();
@@ -203,7 +234,9 @@ fn text(config: &crate::config::TelegramConfig, phase: Phase, frame: usize) -> S
         Phase::Voice => "обработка аудио".to_string(),
         Phase::Running => format!("работаю{}", ".".repeat(frame % 3 + 1)),
         Phase::Waiting => "жду вашего ответа / разрешения".to_string(),
-        Phase::Stopped => "работа остановлена".to_string(),
+        Phase::Paused => "выполнение приостановлено".to_string(),
+        Phase::Unknown => "состояние выполнения неизвестно · /status".to_string(),
+        Phase::Stopped => "индикатор остановлен · итог / статус ниже".to_string(),
     };
     format!("🖥 {provider} · {host} · {status}")
 }
@@ -437,7 +470,7 @@ mod tests {
             403,
             serde_json::json!({"ok":false,"description":"cannot delete"}),
         );
-        let (mut a, _dir, server) = fixture(vec![delivered(11), failed]).await;
+        let (mut a, _dir, server) = fixture(vec![delivered(11), failed, delivered(11)]).await;
         a.tick().await;
         a.stop().await;
         a.tick().await;
@@ -446,6 +479,6 @@ mod tests {
             a.shared.store.activity_messages().unwrap(),
             vec![(71, 1, Some(11))]
         );
-        assert_eq!(server.join().unwrap().len(), 3);
+        assert_eq!(server.join().unwrap().len(), 4);
     }
 }

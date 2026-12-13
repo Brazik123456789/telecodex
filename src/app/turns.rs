@@ -134,10 +134,6 @@ pub(super) async fn process_turn(
         });
     }
 
-    sink.lock()
-        .await
-        .activity_phase(super::activity::Phase::Running)
-        .await;
     let run_result =
         shared
             .codex
@@ -695,6 +691,18 @@ impl LiveTurnSink {
             self.stop_activity().await;
         }
         match event {
+            CodexEvent::RuntimeState(state) => {
+                use super::activity::Phase;
+                use crate::codex::RuntimeState;
+                self.activity_phase(match state {
+                    RuntimeState::Running => Phase::Running,
+                    RuntimeState::Waiting => Phase::Waiting,
+                    RuntimeState::Paused => Phase::Paused,
+                    RuntimeState::Unknown => Phase::Unknown,
+                })
+                .await;
+                return Ok(());
+            }
             CodexEvent::FinalAnswerStarted => {
                 self.activity_final_started = true;
                 self.stop_activity().await;
@@ -710,6 +718,9 @@ impl LiveTurnSink {
                 return Ok(());
             }
             CodexEvent::Progress(text) => {
+                if self.activity.is_some() {
+                    return Ok(());
+                }
                 if self.shared.config.telegram.show_unfinished_messages && !self.has_assistant_text
                 {
                     self.pending_text = progress_status_text(&text);
@@ -757,6 +768,9 @@ impl LiveTurnSink {
     }
 
     async fn set_progress(&mut self, text: impl Into<String>) -> Result<()> {
+        if self.activity.is_some() {
+            return Ok(());
+        }
         if self.shared.config.telegram.show_unfinished_messages && !self.has_assistant_text {
             self.pending_text = progress_status_text(&text.into());
             self.flush(false).await?;
@@ -815,7 +829,7 @@ impl LiveTurnSink {
 
     async fn flush_once(&mut self, force: bool) -> Result<bool> {
         if (!force && !self.shared.config.telegram.show_unfinished_messages)
-            || (force && self.pending_text.trim().is_empty())
+            || self.pending_text.trim().is_empty()
         {
             return Ok(true);
         }
@@ -1871,7 +1885,7 @@ Hi. What should we do next?"
             serde_json::json!({"ok":false,"description":"cannot delete"}),
         );
         let (mut sink, _dir, server) = delivery_sink(
-            vec![delivered(11), failed, delivered(12)],
+            vec![delivered(11), failed.clone(), failed, delivered(12)],
             false,
             false,
             4096,
@@ -1881,6 +1895,12 @@ Hi. What should we do next?"
             super::super::activity::Activity::start(sink.shared.clone(), sink.session_key, 71)
                 .await;
         sink.activity = Some(activity);
+        sink.handle_event(CodexEvent::ThreadStarted("fixture-thread".to_string()))
+            .await
+            .unwrap();
+        sink.handle_event(CodexEvent::Progress("Running command".to_string()))
+            .await
+            .unwrap();
         sink.handle_event(CodexEvent::FinalAnswerCompleted(
             "Useful final answer".to_string(),
         ))
@@ -1891,8 +1911,9 @@ Hi. What should we do next?"
         assert_eq!(sink.last_flushed_text, "Useful final answer");
         let calls = server.join().unwrap();
         assert!(calls[2].0.contains("/deleteMessage "));
-        assert!(calls[3].0.contains("/sendMessage "));
-        assert_eq!(calls[3].1["text"], "Useful final answer");
+        assert!(calls[3].0.contains("/editMessageText "));
+        assert!(calls[4].0.contains("/sendMessage "));
+        assert_eq!(calls[4].1["text"], "Useful final answer");
         assert_eq!(
             sink.shared.store.activity_messages().unwrap(),
             vec![(71, sink.session_key.chat_id, Some(11))]
