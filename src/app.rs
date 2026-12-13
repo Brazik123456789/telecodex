@@ -390,6 +390,8 @@ impl App {
     }
 
     async fn process_update(&self, update: crate::telegram::Update) -> Result<()> {
+        update.validate_broker_batch(self.shared.config.telegram.trusted_broker)?;
+        let batch = update.brazikai_batch;
         if let Some(callback) = update.callback_query {
             self.process_callback_query(callback).await?;
             return Ok(());
@@ -430,13 +432,24 @@ impl App {
             .or(message.caption.as_deref())
             .unwrap_or("")
             .trim();
-        if is_foreign_bot_command(text, self.shared.bot_username.as_deref()) {
+        let material_only = batch.is_some()
+            || message.forward_origin.is_some()
+            || message.forward_date.is_some()
+            || message.text.is_none()
+            || message.reply_to_message.is_some();
+        if !material_only && is_foreign_bot_command(text, self.shared.bot_username.as_deref()) {
             return Ok(());
         }
-        if questions::handle_text_answer(self.shared.clone(), &message, from.id, text).await? {
+        let question_eligible = batch.is_none()
+            && message.forward_origin.is_none()
+            && message.forward_date.is_none()
+            && message.text.is_some();
+        if question_eligible
+            && questions::handle_text_answer(self.shared.clone(), &message, from.id, text).await?
+        {
             return Ok(());
         }
-        if self.dispatch_command_text(&user, &message, text).await? {
+        if !material_only && self.dispatch_command_text(&user, &message, text).await? {
             return Ok(());
         }
         let session_key = SessionKey::new(message.chat.id, message.message_thread_id);
@@ -467,19 +480,38 @@ impl App {
         let session = self.maybe_assign_session_title_from_text(session, text)?;
         self.announce_session_if_switched(from.id, &message.chat, session.key, &session)
             .await?;
-        if is_text_only_steer_candidate(&message, text)
+        if !material_only
+            && is_text_only_steer_candidate(&message, text)
             && self
                 .try_steer_active_turn(session.key, from.id, text)
                 .await?
         {
             return Ok(());
         }
-        let attachments = self.download_attachments(&message, &session).await?;
-        if text.is_empty() && attachments.is_empty() {
+        let mut attachments = Vec::new();
+        let materials = batch
+            .as_ref()
+            .map(|batch| batch.messages.as_slice())
+            .unwrap_or_else(|| std::slice::from_ref(&message));
+        for material in materials {
+            attachments.extend(self.download_attachments(material, &session).await?);
+        }
+        if materials.iter().all(|material| {
+            material
+                .text
+                .as_deref()
+                .or(material.caption.as_deref())
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+        }) && attachments.is_empty()
+        {
             return Ok(());
         }
 
-        let prompt = if !text.is_empty() {
+        let prompt = if material_only {
+            crate::telegram::material_prompt(materials)
+        } else if !text.is_empty() {
             text.to_string()
         } else {
             "Analyze the attached files.".to_string()

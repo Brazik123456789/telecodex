@@ -711,8 +711,103 @@ struct ResponseParameters {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Update {
     pub update_id: i64,
+    pub brazikai_batch: Option<BrazikaiBatch>,
     pub message: Option<Message>,
     pub callback_query: Option<CallbackQuery>,
+}
+
+/// A broker release is one immutable virtual update, never one update per album item.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrazikaiBatch {
+    pub version: u8,
+    pub batch_id: String,
+    pub messages: Vec<Message>,
+}
+
+impl Update {
+    /// Validate every constituent before authentication, downloads or native side effects.
+    pub fn validate_broker_batch(&self, trusted: bool) -> Result<()> {
+        let Some(batch) = &self.brazikai_batch else {
+            return Ok(());
+        };
+        if !trusted {
+            bail!("broker batch extension is disabled");
+        }
+        if batch.version != 1
+            || batch.batch_id.is_empty()
+            || batch.batch_id.len() > 128
+            || batch.messages.is_empty()
+            || batch.messages.len() > 32
+            || serde_json::to_vec(batch)?.len() > 262_144
+            || self.callback_query.is_some()
+        {
+            bail!("invalid broker batch bounds");
+        }
+        let anchor = self
+            .message
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("batch anchor required"))?;
+        let owner = anchor
+            .from
+            .as_ref()
+            .filter(|user| !user.is_bot)
+            .ok_or_else(|| anyhow::anyhow!("batch owner required"))?
+            .id;
+        let mut ids = std::collections::HashSet::new();
+        for message in &batch.messages {
+            if message.chat.id != anchor.chat.id
+                || message.chat.kind != anchor.chat.kind
+                || message.message_thread_id != anchor.message_thread_id
+                || !message
+                    .from
+                    .as_ref()
+                    .is_some_and(|user| user.id == owner && !user.is_bot)
+                || !ids.insert(message.message_id)
+                || message.forum_topic_edited.is_some()
+            {
+                bail!("broker batch scope mismatch");
+            }
+        }
+        if serde_json::to_value(anchor)? != serde_json::to_value(&batch.messages[0])? {
+            bail!("broker batch anchor mismatch");
+        }
+        Ok(())
+    }
+}
+
+/// Quoted reply content is context only. Reply attachments are deliberately not downloaded:
+/// they were not necessarily authorized as constituent owner inputs by the broker.
+pub fn material_prompt(messages: &[Message]) -> String {
+    let mut parts = Vec::new();
+    for message in messages {
+        let mut part = format!("[Telegram material {}]", message.message_id);
+        if let Some(group) = &message.media_group_id {
+            part.push_str(&format!("\nAlbum: {group}"));
+        }
+        if let Some(origin) = &message.forward_origin {
+            part.push_str(&format!("\nForward: {origin}"));
+        } else if message.forward_date.is_some() {
+            part.push_str("\nForwarded material");
+        }
+        if let Some(text) = message.text.as_deref().or(message.caption.as_deref()) {
+            part.push('\n');
+            part.push_str(text);
+        }
+        if let Some(reply) = &message.reply_to_message {
+            part.push_str(&format!(
+                "\n[Quoted reply {}]\n{}",
+                reply.message_id,
+                reply
+                    .text
+                    .as_deref()
+                    .or(reply.caption.as_deref())
+                    .unwrap_or("[non-text reply; attachments excluded]")
+            ));
+        }
+        parts.push(part);
+    }
+    parts.join("\n\n")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -724,6 +819,9 @@ pub struct Message {
     pub text: Option<String>,
     pub reply_to_message: Option<ReplyMessage>,
     pub caption: Option<String>,
+    pub forward_origin: Option<serde_json::Value>,
+    pub forward_date: Option<i64>,
+    pub media_group_id: Option<String>,
     #[serde(default)]
     pub photo: Vec<PhotoSize>,
     pub document: Option<Document>,
@@ -743,6 +841,9 @@ pub struct ReplyMessage {
     pub message_id: i64,
     pub from: Option<User>,
     pub text: Option<String>,
+    pub caption: Option<String>,
+    #[serde(flatten)]
+    pub context: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1228,5 +1329,94 @@ pub(crate) mod tests {
             Some("telecodex_bot")
         ));
         assert!(!is_foreign_bot_command("/status", Some("telecodex_bot")));
+    }
+}
+
+#[cfg(test)]
+mod broker_batch_tests {
+    use super::*;
+    fn batch() -> serde_json::Value {
+        let first = serde_json::json!({"message_id":1,"message_thread_id":7,
+            "chat":{"id":-100,"type":"supergroup"},"from":{"id":100,"is_bot":false,"first_name":"Owner"},
+            "text":"/stop","forward_origin":{"type":"hidden_user","sender_user_name":"Source"},"media_group_id":"album"});
+        let mut second = first.clone();
+        second["message_id"] = 2.into();
+        second.as_object_mut().unwrap().remove("text");
+        second["caption"] = "/new".into();
+        serde_json::json!({"update_id":1,"message":first,"brazikai_batch":{"version":1,"batch_id":"batch-1","messages":[first,second]}})
+    }
+    #[test]
+    fn broker_extension_is_opt_in_and_material_metadata_roundtrips() {
+        let update: Update = serde_json::from_value(batch()).unwrap();
+        assert!(update.validate_broker_batch(false).is_err());
+        update.validate_broker_batch(true).unwrap();
+        let materials = &update.brazikai_batch.as_ref().unwrap().messages;
+        let prompt = material_prompt(materials);
+        assert!(
+            prompt.contains("/stop")
+                && prompt.contains("/new")
+                && prompt.contains("Source")
+                && prompt.contains("Album: album")
+        );
+        let restored: Update =
+            serde_json::from_str(&serde_json::to_string(&update).unwrap()).unwrap();
+        restored.validate_broker_batch(true).unwrap();
+    }
+    #[test]
+    fn validates_entire_batch_before_side_effects() {
+        let original = batch();
+        for (key, value) in [
+            ("message_thread_id", serde_json::json!(8)),
+            ("chat", serde_json::json!({"id":-200,"type":"supergroup"})),
+            (
+                "from",
+                serde_json::json!({"id":200,"is_bot":false,"first_name":"Other"}),
+            ),
+            ("message_id", serde_json::json!(1)),
+        ] {
+            let mut bad = original.clone();
+            bad["brazikai_batch"]["messages"][1][key] = value;
+            assert!(
+                serde_json::from_value::<Update>(bad)
+                    .unwrap()
+                    .validate_broker_batch(true)
+                    .is_err(),
+                "{key}"
+            );
+        }
+        for messages in [vec![], vec![original["message"].clone(); 33]] {
+            let mut bad = original.clone();
+            bad["brazikai_batch"]["messages"] = serde_json::json!(messages);
+            assert!(
+                serde_json::from_value::<Update>(bad)
+                    .unwrap()
+                    .validate_broker_batch(true)
+                    .is_err()
+            );
+        }
+        let mut bad = original.clone();
+        bad["brazikai_batch"]["version"] = 2.into();
+        assert!(
+            serde_json::from_value::<Update>(bad)
+                .unwrap()
+                .validate_broker_batch(true)
+                .is_err()
+        );
+        let mut bad = original.clone();
+        bad["message"]["text"] = "different anchor".into();
+        assert!(
+            serde_json::from_value::<Update>(bad)
+                .unwrap()
+                .validate_broker_batch(true)
+                .is_err()
+        );
+        let mut bad = original;
+        bad["brazikai_batch"]["messages"][1]["caption"] = "x".repeat(262145).into();
+        assert!(
+            serde_json::from_value::<Update>(bad)
+                .unwrap()
+                .validate_broker_batch(true)
+                .is_err()
+        );
     }
 }

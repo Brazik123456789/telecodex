@@ -1,7 +1,7 @@
 name: Rust qualification
 on:
   push:
-    branches: [master, 'issue-*']
+    branches: [master, 'issue-*', 'brazikai/**']
   pull_request:
     branches: [master]
 permissions:

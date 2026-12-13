@@ -27,6 +27,9 @@ pub struct Config {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TelegramConfig {
+    /// Accept versioned material batches only from an explicitly trusted broker.
+    #[serde(default)]
+    pub trusted_broker: bool,
     pub bot_token: Option<String>,
     pub bot_token_env: Option<String>,
     pub bot_token_file: Option<PathBuf>,
@@ -126,6 +129,7 @@ impl Config {
     }
 
     fn validate(&mut self) -> Result<()> {
+        self.telegram.validate_broker_endpoint()?;
         if !self.codex.default_cwd.is_absolute() {
             bail!("codex.default_cwd must be an absolute path");
         }
@@ -221,6 +225,23 @@ impl Config {
 }
 
 impl TelegramConfig {
+    fn validate_broker_endpoint(&self) -> Result<()> {
+        if self.trusted_broker {
+            let url = reqwest::Url::parse(&self.api_base)?;
+            if url.scheme() != "http"
+                || !matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "::1"))
+                || !url.username().is_empty()
+                || url.password().is_some()
+                || url.path() != "/"
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                bail!("trusted_broker requires a loopback HTTP api_base");
+            }
+        }
+        Ok(())
+    }
+
     pub fn resolve_token(&self) -> Result<String> {
         if let Some(path) = &self.bot_token_file {
             let mut options = fs::OpenOptions::new();
@@ -536,5 +557,33 @@ mod tests {
     fn rejects_invalid_completion_notify_usernames() {
         assert!(normalize_completion_notify_username("@bad-name").is_err());
         assert!(normalize_completion_notify_username("@abc").is_err());
+    }
+}
+
+#[cfg(test)]
+mod broker_config_tests {
+    use super::*;
+    #[test]
+    fn trusted_broker_requires_an_explicit_loopback_endpoint() {
+        for endpoint in [
+            "https://api.telegram.org",
+            "http://example.test",
+            "http://localhost",
+            "http://user@127.0.0.1",
+            "http://127.0.0.1/other",
+            "http://127.0.0.1/?q=1",
+        ] {
+            let config: TelegramConfig =
+                toml::from_str(&format!("trusted_broker=true\napi_base={endpoint:?}")).unwrap();
+            assert!(config.validate_broker_endpoint().is_err(), "{endpoint}");
+        }
+        for endpoint in ["http://127.0.0.1:21555", "http://[::1]:21555"] {
+            let config: TelegramConfig =
+                toml::from_str(&format!("trusted_broker=true\napi_base={endpoint:?}")).unwrap();
+            config.validate_broker_endpoint().unwrap();
+        }
+        let config: TelegramConfig = toml::from_str("api_base='https://api.telegram.org'").unwrap();
+        assert!(!config.trusted_broker);
+        config.validate_broker_endpoint().unwrap();
     }
 }
