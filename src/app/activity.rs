@@ -327,7 +327,17 @@ impl Activity {
                 self.last_text = sent_text.expect("HTTP follows activity preparation");
             }
             Err(ActivityOutboundError::Dispatched(error)) => {
-                if let Some(seconds) = super::support::telegram_retry_after(&error) {
+                // Only an actual 429 can prove that a qualified Send was rejected.
+                // A 5xx retry hint remains uncertain; legacy/edit backoff is unchanged.
+                let retry_after = if send_proof.is_some()
+                    && super::support::telegram_status(&error)
+                        != Some(reqwest::StatusCode::TOO_MANY_REQUESTS)
+                {
+                    None
+                } else {
+                    super::support::telegram_retry_after(&error)
+                };
+                if let Some(seconds) = retry_after {
                     if let Some(proof) = &send_proof {
                         if self
                             .shared
@@ -630,7 +640,7 @@ mod tests {
     {
         let failure = (
             502,
-            serde_json::json!({"ok":false,"description":"synthetic response lost"}),
+            serde_json::json!({"ok":false,"description":"synthetic response lost","parameters":{"retry_after":0}}),
         );
         let (mut a, _dir, server) = fixture_protocol(vec![failure, delivered(12)], true).await;
         a.tick().await;
