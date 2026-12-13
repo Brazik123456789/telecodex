@@ -562,7 +562,9 @@ def scenario(mode):
                             assert started.wait(12), 'first native turn did not start'
                         result = [update(6 if stalled_steer else 2, 'second human input')]
                     elif poll == 3 and stalled_steer:
-                        if not steered.wait(READINESS_SECONDS):
+                        if readiness_failures:
+                            result = []  # A failed startup must not start another phase or delay teardown.
+                        elif not steered.wait(READINESS_SECONDS):
                             readiness_failures.append('native steer was not observed')
                             result = []
                         else:
