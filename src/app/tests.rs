@@ -81,6 +81,7 @@ impl Drop for CodexHomeGuard {
 fn sample_config(db_path: PathBuf, default_cwd: PathBuf) -> Config {
     Config {
         telegram: crate::config::TelegramConfig {
+            questions_v2: false,
             activity_indicator: false,
             activity_provider: Default::default(),
             activity_host: Default::default(),
@@ -147,6 +148,8 @@ fn sample_app() -> (App, NamedTempFile) {
         history_page_cache: Mutex::new(HistoryPageCache::default()),
         pending_approvals: Mutex::new(HashMap::new()),
         pending_questions: Mutex::new(HashMap::new()),
+        pending_questions_v2: Mutex::new(HashMap::new()),
+        question_turn_changed: tokio::sync::Notify::new(),
         pending_icon_pickers: Mutex::new(HashMap::new()),
         pending_codex_login: Mutex::new(None),
         codex_login_backoff_until: Mutex::new(None),
@@ -1829,6 +1832,8 @@ fn rebinds_stale_session_to_latest_active_thread_for_same_cwd() {
         history_page_cache: Mutex::new(HistoryPageCache::default()),
         pending_approvals: Mutex::new(HashMap::new()),
         pending_questions: Mutex::new(HashMap::new()),
+        pending_questions_v2: Mutex::new(HashMap::new()),
+        question_turn_changed: tokio::sync::Notify::new(),
         pending_icon_pickers: Mutex::new(HashMap::new()),
         pending_codex_login: Mutex::new(None),
         codex_login_backoff_until: Mutex::new(None),
@@ -1896,6 +1901,8 @@ fn keeps_truly_archived_session_unbound_when_no_active_replacement_exists() {
         history_page_cache: Mutex::new(HistoryPageCache::default()),
         pending_approvals: Mutex::new(HashMap::new()),
         pending_questions: Mutex::new(HashMap::new()),
+        pending_questions_v2: Mutex::new(HashMap::new()),
+        question_turn_changed: tokio::sync::Notify::new(),
         pending_icon_pickers: Mutex::new(HashMap::new()),
         pending_codex_login: Mutex::new(None),
         codex_login_backoff_until: Mutex::new(None),

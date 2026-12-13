@@ -43,6 +43,27 @@ impl TelegramClient {
         self.post::<(), User>("getMe", None).await
     }
 
+    /// Optional broker extension; an old broker's unknown-method rejection is fatal.
+    pub async fn require_question_protocol(&self) -> Result<()> {
+        let capability: serde_json::Value = self
+            .post::<(), serde_json::Value>("brazikaiQuestionCapabilities", None)
+            .await?;
+        if capability.get("protocol").and_then(|v| v.as_str()) != Some("brazikai-question")
+            || capability.get("schema").and_then(|v| v.as_u64()) != Some(2)
+            || capability
+                .get("outbound_receipts")
+                .and_then(|v| v.as_bool())
+                != Some(true)
+            || capability
+                .get("qualified_replies")
+                .and_then(|v| v.as_bool())
+                != Some(true)
+        {
+            bail!("broker does not support question protocol v2");
+        }
+        Ok(())
+    }
+
     pub async fn get_updates(&self, offset: Option<i64>, timeout: u32) -> Result<Vec<Update>> {
         #[derive(Serialize)]
         struct Payload {
@@ -727,6 +748,8 @@ struct ResponseParameters {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Update {
+    #[serde(default)]
+    pub brazikai_question_reply: Option<QuestionReply>,
     pub update_id: i64,
     pub brazikai_batch: Option<BrazikaiBatch>,
     pub message: Option<Message>,
@@ -950,8 +973,37 @@ pub struct BotCommand {
     pub description: String,
 }
 
+/// Private transport metadata. Visible text and opaque tokens never authorize a reply.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionMetadata {
+    pub schema: u8,
+    pub request_key: String,
+    pub question_id: String,
+    pub question_index: usize,
+    pub question_count: usize,
+    pub revision: u32,
+    pub owner_user_id: i64,
+    pub native_thread_id: String,
+    pub native_turn_id: String,
+    pub native_request_id: crate::user_input::NativeRequestId,
+    pub item_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuestionReply {
+    pub schema: u8,
+    pub request_key: String,
+    pub question_id: String,
+    pub message_id: i64,
+    pub revision: u32,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SendMessage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brazikai_question: Option<QuestionMetadata>,
     pub chat_id: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message_thread_id: Option<i64>,
@@ -1034,6 +1086,7 @@ impl SendMessage {
             parse_mode: "HTML".to_string(),
             link_preview_options: Some(LinkPreviewOptions { is_disabled: true }),
             reply_markup: None,
+            brazikai_question: None,
         }
     }
 }
@@ -1333,6 +1386,26 @@ pub(crate) mod tests {
         );
         let requests = server.join().unwrap();
         assert!(requests[1].0.contains("/sendDocument"));
+    }
+
+    #[tokio::test]
+    async fn question_protocol_requires_explicit_broker_capability() {
+        let (base, server) = serve_api(vec![
+            (200, serde_json::json!({"ok":true,"result":true})),
+            (
+                200,
+                serde_json::json!({"ok":true,"result":{"protocol":"brazikai-question","schema":2,"outbound_receipts":true,"qualified_replies":true}}),
+            ),
+        ]);
+        let client = TelegramClient::new("synthetic-capability".into(), base);
+        assert!(client.require_question_protocol().await.is_err());
+        client.require_question_protocol().await.unwrap();
+        let requests = server.join().unwrap();
+        assert!(requests.iter().all(|(path, _)| {
+            path.split_whitespace()
+                .nth(1)
+                .is_some_and(|p| p.ends_with("/brazikaiQuestionCapabilities"))
+        }));
     }
 
     #[test]
