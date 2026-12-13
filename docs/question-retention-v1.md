@@ -147,6 +147,15 @@ complete-ASR or canonical option answer after verified rotation without reviving
 old media. This fork consumes that authority; it does not implement BAI's scheduler,
 writer-stop attestation, cleanup or authentication.
 
+A known terminal native turn closes its steer receiver before awaited process
+shutdown, then drains it with `recv()` until `None` as documented by Tokio 1.50.
+Buffered unread inputs get an explicit not-dispatched rejection, allowing the
+existing serialized queue fallback even while the old active handle still exists.
+Later sends to the closed receiver fail before dispatch. Already sent/unacknowledged
+pending steers remain UNKNOWN; an unconfirmed turn exit or early channel/RPC error
+never becomes a generic queue authorization. This fixes native PR16 QA P2 without
+adding a fixture-only native-completed barrier to the ordinary user flow.
+
 Required text gates remain fmt, locked no-default tests, all-targets clippy with
 warnings denied, build, ingress, icons and all 23 legacy + 9 q2 question journeys.
 The same existing question entrypoint also runs eight retention lifecycle variants:

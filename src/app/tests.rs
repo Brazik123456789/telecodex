@@ -404,6 +404,43 @@ async fn falls_back_when_the_active_turn_rejects_steering() {
     responder.await.unwrap();
 }
 
+#[tokio::test]
+async fn closed_terminal_inbox_allows_fallback_while_active_handle_still_exists() {
+    let (app, _db) = sample_app();
+    let key = SessionKey::new(1, Some(2));
+    let (turn_tx, _turn_rx) = mpsc::unbounded_channel();
+    let (steer_tx, mut steer_rx) = mpsc::unbounded_channel();
+    app.workers.lock().await.insert(
+        key,
+        SessionWorkerHandle {
+            sender: turn_tx,
+            cancel: Arc::new(StdMutex::new(None)),
+            steer: Arc::new(StdMutex::new(Some(ActiveTurnSteerHandle {
+                turn_id: 17,
+                sender: steer_tx,
+            }))),
+        },
+    );
+    steer_rx.close();
+    assert!(
+        !app.try_steer_active_turn(key, 100, "late canonical answer")
+            .await
+            .unwrap()
+    );
+    assert!(
+        app.workers
+            .lock()
+            .await
+            .get(&key)
+            .unwrap()
+            .steer
+            .lock()
+            .unwrap()
+            .is_some()
+    );
+    assert!(steer_rx.recv().await.is_none());
+}
+
 #[tokio::test(start_paused = true)]
 async fn keeps_steering_pending_past_the_previous_timeout() {
     let (app, _db) = sample_app();

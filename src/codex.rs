@@ -504,6 +504,9 @@ where
     let binary = &runner.binary;
     let shared_app_server = runner.shared_app_server;
     let question_retention = runner.question_retention;
+    // Early errors (including a possibly partial RPC write) keep channel/oneshot
+    // failure uncertain. Only the known-terminal footer explicitly authorizes
+    // fallback for an unread inbox; no generic channel error becomes rejection.
     let mut process = AppServerProcess::spawn(binary, shared_app_server).await?;
     process.initialize().await?;
     if let Some(mode) = session.collaboration_mode {
@@ -686,7 +689,7 @@ where
         turn_error =
             Some("native event stream ended before the selected turn completed".to_string());
     }
-    reject_outstanding_steers(queued_steers, pending_steers);
+    finish_steers(&mut steer_rx, queued_steers, pending_steers, turn_completed).await;
     for closed in open_inputs.into_values() {
         closed.cancel();
     }
@@ -791,6 +794,32 @@ fn steer_response(
         None => Err(CodexSteerError::Undetermined(
             "turn/steer response missing turnId".to_string(),
         )),
+    }
+}
+
+/// Close before any shutdown await so a stale active sender cannot accept input
+/// into an unread inbox. Tokio requires recv-until-None after close (including
+/// sends accepted before close), rather than a potentially incomplete try_recv.
+/// https://docs.rs/tokio/1.50.0/tokio/sync/mpsc/struct.UnboundedReceiver.html#method.close
+async fn finish_steers(
+    incoming: &mut mpsc::UnboundedReceiver<CodexSteerRequest>,
+    queued: VecDeque<CodexSteerRequest>,
+    pending: HashMap<u64, PendingSteer>,
+    known_terminal: bool,
+) {
+    incoming.close();
+    reject_outstanding_steers(queued, pending);
+    while let Some(steer) = incoming.recv().await {
+        let error = if known_terminal {
+            CodexSteerError::Rejected(
+                "selected turn is terminal; unread input was not dispatched".into(),
+            )
+        } else {
+            CodexSteerError::Undetermined(
+                "selected turn outcome is unconfirmed; unread input held".into(),
+            )
+        };
+        let _ = steer.response.send(Err(error));
     }
 }
 
@@ -2329,6 +2358,76 @@ while True:
                 "expectedTurnId": "turn-7",
             })
         );
+    }
+
+    #[tokio::test]
+    async fn terminal_steer_inbox_closes_and_settles_unread_without_replaying_pending() {
+        let (sender, mut incoming) = mpsc::unbounded_channel();
+        let (unread_tx, unread_rx) = oneshot::channel();
+        sender
+            .send(CodexSteerRequest {
+                text: "late canonical answer".into(),
+                question_update_id: Some(7),
+                response: unread_tx,
+            })
+            .unwrap_or_else(|_| panic!("inbox open"));
+        let (queued_tx, queued_rx) = oneshot::channel();
+        let queued = VecDeque::from([CodexSteerRequest {
+            text: "queued answer".into(),
+            question_update_id: Some(8),
+            response: queued_tx,
+        }]);
+        let (pending_tx, pending_rx) = oneshot::channel();
+        let pending = HashMap::from([(
+            1,
+            PendingSteer {
+                expected_turn_id: "turn-7".into(),
+                response: pending_tx,
+            },
+        )]);
+        finish_steers(&mut incoming, queued, pending, true).await;
+        assert!(matches!(
+            unread_rx.await.unwrap(),
+            Err(CodexSteerError::Rejected(_))
+        ));
+        assert!(matches!(
+            queued_rx.await.unwrap(),
+            Err(CodexSteerError::Rejected(_))
+        ));
+        assert!(matches!(
+            pending_rx.await.unwrap(),
+            Err(CodexSteerError::Undetermined(_))
+        ));
+        let (after_tx, _after_rx) = oneshot::channel();
+        assert!(
+            sender
+                .send(CodexSteerRequest {
+                    text: "following answer".into(),
+                    question_update_id: Some(9),
+                    response: after_tx
+                })
+                .is_err()
+        );
+        assert!(incoming.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_turn_exit_does_not_authorize_unread_queue_fallback() {
+        let (sender, mut incoming) = mpsc::unbounded_channel();
+        let (response, received) = oneshot::channel();
+        sender
+            .send(CodexSteerRequest {
+                text: "held answer".into(),
+                question_update_id: Some(7),
+                response,
+            })
+            .unwrap_or_else(|_| panic!("inbox open"));
+        finish_steers(&mut incoming, VecDeque::new(), HashMap::new(), false).await;
+        assert!(matches!(
+            received.await.unwrap(),
+            Err(CodexSteerError::Undetermined(_))
+        ));
+        assert!(sender.is_closed());
     }
 
     #[test]
