@@ -18,6 +18,20 @@ use tracing_subscriber::EnvFilter;
 #[tokio::main]
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--broker-capabilities") {
+        if args.len() != 2 {
+            anyhow::bail!("Usage: telecodex --broker-capabilities");
+        }
+        println!(
+            "{}",
+            serde_json::json!({
+                "protocol":"brazikai-broker", "schema":1, "batch_versions":[1],
+                "material_only_controls":true,
+                "audio_transcription":cfg!(feature = "audio-transcription")
+            })
+        );
+        return Ok(());
+    }
     if args.get(1).map(String::as_str) == Some("--probe-native") {
         if !(args.len() == 4 || (args.len() == 5 && args[4] == "--create-thread-probes")) {
             anyhow::bail!(

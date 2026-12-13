@@ -78,7 +78,9 @@ import_desktop_history=false
 
 def scenario(mode):
     stalled_steer = mode == 'stalled_steer'
-    retain_commentary = mode.startswith('retained_commentary')
+    broker_batch = mode == 'broker_batch'
+    broker_material = mode in ('broker_batch','broker_forwarded','broker_caption','broker_reply')
+    retain_commentary = mode.startswith('retained_commentary') or broker_material
     drafts = mode.endswith('_drafts')
     show_unfinished = '_hidden' not in mode and not stalled_steer
     foreign_events = mode.endswith('_foreign_events')
@@ -275,6 +277,7 @@ while True:
 ''')
         fake.chmod(0o700)
         polls, message_id = 0, 30
+        downloads = []
         permanent, outbound, methods, empty_rejected = {}, [], [], []
         lock = threading.Lock()
 
@@ -284,7 +287,29 @@ while True:
                     'from': {'id': 100, 'is_bot': False, 'first_name': 'Synthetic'},
                     'chat': {'id': 100, 'type': 'private'}, 'text': text}}
 
+        def batch_update():
+            first = update(1, '/stop')['message']
+            first['forward_origin'] = {'type':'hidden_user','sender_user_name':'Quoted source'}
+            if mode == 'broker_forwarded': return {'update_id':1,'message':first}
+            if mode == 'broker_caption':
+                del first['text']; first.pop('forward_origin'); first['caption'] = '/new'
+                return {'update_id':1,'message':first}
+            if mode == 'broker_reply':
+                first.pop('forward_origin'); first['reply_to_message'] = {'message_id':80,'text':'/new'}
+                return {'update_id':1,'message':first}
+            first['media_group_id'] = 'album-1'
+            second = update(2, 'unused')['message']
+            del second['text']
+            second.update(caption='/new', media_group_id='album-1', document={'file_id':'owned-fixture','file_name':'notes.txt','mime_type':'text/plain'})
+            return {'update_id':1,'message':first,'brazikai_batch':{'version':1,'batch_id':'synthetic-release','messages':[first,second]}}
+
         class Telegram(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                assert self.path.endswith('/files/notes.txt'), self.path
+                data = b'Synthetic batch attachment'
+                downloads.append(self.path)
+                self.send_response(200); self.send_header('Content-Length',str(len(data))); self.end_headers(); self.wfile.write(data)
+
             def do_POST(self):
                 nonlocal polls, message_id
                 payload = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))) or b'{}')
@@ -299,9 +324,11 @@ while True:
                         polls += 1
                         poll = polls
                     if poll == 1:
-                        result = [update(1, '/status' if missing_binding else 'first human input')]
+                        result = [batch_update()] if broker_material else [update(1, '/status' if missing_binding else 'first human input')]
                         if stalled_steer:
                             result = [dict(update(n, 'first human input'), message=dict(update(n, 'first human input')['message'], message_thread_id=6+n, chat={'id':99+n,'type':'private'})) for n in range(1,6)]
+                    elif poll == 2 and broker_material:
+                        result = [batch_update()]  # Identical virtual update replay before offset acknowledgement.
                     elif poll == 2 and not retain_commentary:
                         if missing_binding:
                             with sqlite3.connect(root / 'state.sqlite') as db:
@@ -323,6 +350,9 @@ while True:
                     else:
                         time.sleep(.15)
                         result = []
+                elif method == 'getFile':
+                    assert payload['file_id'] == 'owned-fixture'
+                    result = {'file_path':'files/notes.txt'}
                 elif method in ('sendMessage', 'editMessageText'):
                     if not html.unescape(re.sub(r'<[^>]*>', '', payload['text'])).strip():
                         empty_rejected.append(method)
@@ -364,6 +394,7 @@ edit_debounce_ms=100
 [telegram]
 bot_token_file="{token}"
 api_base="http://127.0.0.1:{telegram.server_port}"
+trusted_broker={str(broker_material).lower()}
 use_message_drafts={str(drafts).lower()}
 show_unfinished_messages={str(show_unfinished).lower()}
 [codex]
@@ -437,6 +468,16 @@ import_desktop_history=false
                     assert any('Turn failed:' in text for text in permanent.values())
                 print(json.dumps({'scenario': mode, 'success_not_fabricated': True, 'input_preserved': True, 'exit': process.returncode}), flush=True)
                 return
+            if broker_material:
+                assert rows == [(1, 'settled', 1)], (rows, err)
+                assert len(starts) == 1 and not steers, (starts, steers)
+                if broker_batch: assert '/stop' in starts[0] and '/new' in starts[0] and 'Quoted source' in starts[0], starts
+                else: assert ('/new' if mode == 'broker_caption' else '/stop') in starts[0], starts
+                assert len(downloads) == (1 if broker_batch else 0), downloads
+                with sqlite3.connect(root / 'state.sqlite') as db:
+                    assert db.execute('SELECT count(*) FROM turns').fetchone()[0] == 1
+                print(json.dumps({'scenario':mode,'native_turns':1,'attachment_downloads':len(downloads),'commands_not_executed':True,'replay_not_redispatched':True}),flush=True)
+                return
             if retain_commentary:
                 assert rows == [(1, 'settled', 1)], (mode, rows, {'empty_rejected':empty_rejected,'failures':[text for text in permanent.values() if text.startswith('Turn failed:')]}, err)
                 assert not empty_rejected, (mode,empty_rejected)
@@ -507,7 +548,7 @@ if __name__ == '__main__':
             scenario(mode)
     else:
         token_probe()
-        for mode in ['stalled_steer', 'accepted_steer', 'unacknowledged_steer', 'missing_saved_binding',
+        for mode in ['broker_batch','broker_forwarded','broker_caption','broker_reply', 'stalled_steer', 'accepted_steer', 'unacknowledged_steer', 'missing_saved_binding',
                      'retained_commentary_drafts', 'retained_commentary_preview',
                      'retained_commentary_only', 'retained_commentary_hidden',
                      'retained_commentary_hidden_drafts', 'retained_commentary_hidden_only',

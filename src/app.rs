@@ -435,11 +435,16 @@ impl App {
         let material_only = batch.is_some()
             || message.forward_origin.is_some()
             || message.forward_date.is_some()
-            || message.text.is_none();
+            || message.text.is_none()
+            || message.reply_to_message.is_some();
         if !material_only && is_foreign_bot_command(text, self.shared.bot_username.as_deref()) {
             return Ok(());
         }
-        if !material_only
+        let question_eligible = batch.is_none()
+            && message.forward_origin.is_none()
+            && message.forward_date.is_none()
+            && message.text.is_some();
+        if question_eligible
             && questions::handle_text_answer(self.shared.clone(), &message, from.id, text).await?
         {
             return Ok(());

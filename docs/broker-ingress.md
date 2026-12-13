@@ -31,3 +31,9 @@ remain tracked in BrazikAI Issue #3. Deploy the reviewed fork SHA with text-only
 features, separate DB/CODEX_HOME/cwd and synthetic worker token. Keep the prior
 binary/config/database checkpoint for rollback; do not copy unrelated native
 history or reset admitted offsets.
+
+The side-effect-free `telecodex --broker-capabilities` command returns schema 1,
+protocol `brazikai-broker`, batch version 1 and the audio feature flag before
+loading a configuration or accessing credentials. A broker launcher must verify
+this capability and a qualified binary SHA256 before activation. A legacy binary
+that merely ignores unknown TOML/Update fields is not compatible.

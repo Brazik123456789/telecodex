@@ -791,7 +791,7 @@ pub fn material_prompt(messages: &[Message]) -> String {
             part.push_str("\nForwarded material");
         }
         if let Some(text) = message.text.as_deref().or(message.caption.as_deref()) {
-            part.push_str("\n");
+            part.push('\n');
             part.push_str(text);
         }
         if let Some(reply) = &message.reply_to_message {
@@ -801,6 +801,7 @@ pub fn material_prompt(messages: &[Message]) -> String {
                 reply
                     .text
                     .as_deref()
+                    .or(reply.caption.as_deref())
                     .unwrap_or("[non-text reply; attachments excluded]")
             ));
         }
@@ -840,6 +841,9 @@ pub struct ReplyMessage {
     pub message_id: i64,
     pub from: Option<User>,
     pub text: Option<String>,
+    pub caption: Option<String>,
+    #[serde(flatten)]
+    pub context: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

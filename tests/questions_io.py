@@ -311,6 +311,33 @@ import_desktop_history=false
 
 
 def scenario(binary, mode):
+    if mode == 'broker_material':
+        j = Journey(binary, 'roundtrip')
+        j.config.write_text(j.config.read_text().replace('[telegram]', '[telegram]\ntrusted_broker=true'))
+        try:
+            j.start()
+            j.admit('/plan produce a small plan')
+            j.wait(lambda: j.controls(1))
+            with j.lock:
+                j.sequence += 1
+                first = {'message_id':200,'message_thread_id':7,'chat':{'id':100,'type':'private'},'from':{'id':100,'is_bot':False,'first_name':'Owner'},'text':'Small','forward_origin':{'type':'hidden_user','sender_user_name':'Quoted source'}}
+                second = dict(first, message_id=201, text='/stop')
+                update = {'update_id':j.sequence,'message':first,'brazikai_batch':{'version':1,'batch_id':'while-question-pending','messages':[first,second]}}
+                batch_id = j.sequence
+                j.updates.append(update)
+            j.wait(lambda: j.row('SELECT status FROM incoming_updates WHERE update_id=?',(batch_id,)) == [('queued',)])
+            assert not j.answers, j.answers
+            assert len([r for r in j.rpc if r.get('method') == 'turn/start']) == 1
+            assert not [r for r in j.rpc if r.get('method') in ('turn/steer','turn/interrupt')]
+            j.admit('/stop')
+            j.wait(lambda: len([r for r in j.rpc if r.get('method') == 'turn/start']) == 2)
+            starts = [r for r in j.rpc if r.get('method') == 'turn/start']
+            assert 'Small' in starts[1]['params']['input'][0]['text'] and '/stop' in starts[1]['params']['input'][0]['text']
+            assert not j.answers
+            print(json.dumps({'scenario':mode,'batch_enqueued_once':True,'pending_question_not_answered':True,'material_stop_not_executed':True}),flush=True)
+        finally:
+            j.close()
+        return
     j = Journey(binary, mode)
     question_id = 17 if mode == 'numeric' else 'question-native-topic-7'
     try:
@@ -503,5 +530,5 @@ def scenario(binary, mode):
 
 if __name__ == '__main__':
     binary = str(pathlib.Path(sys.argv[1]).resolve())
-    for mode in sys.argv[2:] or ['implicit_reply','force_reply','roundtrip','async','numeric','long','two_topics','default','cancel','stop','secret','restart','restart_gap','disconnect','unsupported','wrong_receipt','reopen_failure','question_send_failure','answer_store_failure','receipt_store_failure','initial_send_failure','initial_receipt_store_failure']:
+    for mode in sys.argv[2:] or ['broker_material','implicit_reply','force_reply','roundtrip','async','numeric','long','two_topics','default','cancel','stop','secret','restart','restart_gap','disconnect','unsupported','wrong_receipt','reopen_failure','question_send_failure','answer_store_failure','receipt_store_failure','initial_send_failure','initial_receipt_store_failure']:
         scenario(binary, mode)
