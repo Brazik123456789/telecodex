@@ -106,9 +106,12 @@ class Questions(Journey):
                         sock.sendall(b'\x88\x00');return
                     if self.mode not in ('v2_open','v2_partial','v2_cancel'):finish()
                 elif number>=3:finish()
+                else:self.finish_late=finish
             elif method=='turn/steer':
-                send({'id':rid,'result':{'turnId':turn}})
-                finish()
+                if self.mode=='v2_rejected':send({'id':rid,'error':{'code':-32602,'message':'synthetic known steer rejection'}})
+                else:
+                    send({'id':rid,'result':{'turnId':turn}})
+                    finish()
             elif method=='turn/interrupt':
                 send({'id':rid,'result':{}})
                 event('turn/completed',{'turn':{'id':turn,'status':'interrupted'}})
@@ -184,15 +187,22 @@ def run(binary, mode):
                 j.wait(lambda:len(starts())==2)
                 if mode=='v2_partial':
                     assert 'Saved second' in starts()[1]['params']['input'][0]['text']
-                j.admit('Late following',reply=controls[next_index][0]['message_id'])
-                j.wait(lambda:len([r for r in j.rpc if r.get('method')=='turn/steer'])==1 and j.row('SELECT status FROM turns ORDER BY id')==[('completed',),('completed',)])
+                following=j.admit('Late following',reply=controls[next_index][0]['message_id'])
+                if mode=='v2_rejected':
+                    j.wait(lambda:j.row('SELECT status FROM incoming_updates WHERE update_id=?',(following,))==[('queued',)])
+                    assert len(starts())==2, 'following work must wait for the current turn'
+                    j.finish_late()
+                    j.wait(lambda:len(starts())==3 and j.row('SELECT status FROM turns ORDER BY id')==[('completed',)]*3)
+                else:
+                    j.wait(lambda:len([r for r in j.rpc if r.get('method')=='turn/steer'])==1 and j.row('SELECT status FROM turns ORDER BY id')==[('completed',),('completed',)])
                 if mode=='v2_partial':
                     j.wait(lambda:j.row('SELECT status FROM incoming_updates WHERE update_id=?',(saved,))==[('settled',)])
                 j.admit('Late third',reply=controls[2][0]['message_id'])
-                j.wait(lambda:len(starts())==3 and j.row('SELECT status FROM turns ORDER BY id')==[('completed',)]*3)
+                expected=4 if mode=='v2_rejected' else 3
+                j.wait(lambda:len(starts())==expected and j.row('SELECT status FROM turns ORDER BY id')==[('completed',)]*expected)
                 duplicate=j.admit('Late third',reply=controls[2][0]['message_id'])
                 j.wait(lambda:j.row('SELECT status FROM incoming_updates WHERE update_id=?',(duplicate,))==[('handled',)])
-                assert len(starts())==3 and not j.answers
+                assert len(starts())==expected and not j.answers
                 assert {r['params']['threadId'] for r in starts()}=={'same-native-thread'}
                 assert len([r for r in j.rpc if r.get('method')=='thread/start'])==1
                 assert 'Late answer' in starts()[1]['params']['input'][0]['text']
@@ -201,5 +211,5 @@ def run(binary, mode):
 
 
 if __name__=='__main__':
-    for mode in sys.argv[2:] or ['v2_open','v2_late','v2_restart','v2_stop','v2_partial','v2_unresolved','v2_cancel','v2_broker']:
+    for mode in sys.argv[2:] or ['v2_open','v2_late','v2_restart','v2_stop','v2_partial','v2_unresolved','v2_cancel','v2_broker','v2_rejected']:
         run(str(pathlib.Path(sys.argv[1]).resolve()),mode)

@@ -467,6 +467,14 @@ async fn accept(
             .await?;
             return Ok(());
         }
+        // A false result with an active handle is a definite rejection (or no
+        // transmission). Unknown acknowledgement returns true and never queues.
+        let had_active = {
+            let workers = app.workers.lock().await;
+            workers
+                .get(&set.key)
+                .is_some_and(|w| w.steer.lock().expect("steer mutex poisoned").is_some())
+        };
         if app
             .try_steer_active_turn(set.key, set.owner, &prompt)
             .await?
@@ -478,7 +486,7 @@ async fn accept(
         if !allowed {
             continue;
         }
-        if !waiting && !still_waiting {
+        if had_active || (!waiting && !still_waiting) {
             app.enqueue_question_turn(
                 TurnRequest {
                     session_key: set.key,
