@@ -378,6 +378,43 @@ impl CodexRunner {
         }
         Ok(models)
     }
+    /// Catalog uses this runner's existing binary/home/transport. No model turn.
+    pub async fn conversation_read(&self, method: &str, params: Value) -> Result<Value> {
+        anyhow::ensure!(
+            matches!(method, "thread/list" | "thread/read" | "thread/turns/list"),
+            "unsupported conversation read"
+        );
+        self.conversation_rpc(method, params).await
+    }
+
+    /// ChatGPT adapter adoption resolves the verified remote conversation, never sends text.
+    pub async fn conversation_adopt(&self, id: &str, cwd: &Path) -> Result<()> {
+        let response = self
+            .conversation_rpc(
+                "thread/resume",
+                json!({"threadId":id,"cwd":cwd,"excludeTurns":true}),
+            )
+            .await?;
+        anyhow::ensure!(
+            response.pointer("/thread/id").and_then(Value::as_str) == Some(id),
+            "conversation adoption returned another ID"
+        );
+        Ok(())
+    }
+
+    async fn conversation_rpc(&self, method: &str, params: Value) -> Result<Value> {
+        tokio::time::timeout(Duration::from_secs(12), async {
+            let mut process = AppServerProcess::spawn(&self.binary, self.shared_app_server).await?;
+            process.initialize().await?;
+            let id = process.send_request(method, params).await?;
+            let response = process.await_response(id).await?;
+            process.shutdown().await?;
+            Ok(response)
+        })
+        .await
+        .context("conversation operation timed out")?
+    }
+
     pub async fn set_thread_name(&self, thread_id: &str, name: &str) -> Result<()> {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let mut process = AppServerProcess::spawn(&self.binary, self.shared_app_server).await?;
@@ -1687,6 +1724,12 @@ impl AppServerProcess {
             .and_then(Value::as_str)
             .map(str::to_string)
             .ok_or_else(|| anyhow!("app-server `{method}` response missing thread id"))?;
+        if let Some(expected) = &session.codex_thread_id {
+            anyhow::ensure!(
+                &thread_id == expected,
+                "existing thread resume returned a different ID; turn held"
+            );
+        }
         let model = response
             .get("model")
             .and_then(Value::as_str)

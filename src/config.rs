@@ -27,6 +27,17 @@ pub struct Config {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct TelegramConfig {
+    /// Typed broker catalog reads, disabled for legacy brokers.
+    #[serde(default)]
+    pub conversation_catalog_v1: bool,
+    #[serde(default)]
+    pub conversation_catalog_provider: ConversationCatalogProvider,
+    /// Explicit source workspace aliases approved by the operator for restored history.
+    #[serde(default)]
+    pub conversation_catalog_source_cwd_aliases: Vec<PathBuf>,
+    /// Operator checkpoint: source writer has released restored threads before activation.
+    #[serde(default)]
+    pub conversation_catalog_attach_released: bool,
     /// Opt-in durable per-question messages and known-complete late answers.
     #[serde(default)]
     pub questions_v2: bool,
@@ -69,6 +80,14 @@ pub struct TelegramConfig {
     pub stale_topic_action: StaleTopicAction,
     #[serde(default)]
     pub completion_notify_usernames: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ConversationCatalogProvider {
+    #[default]
+    Codex,
+    Chatgpt,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
@@ -262,6 +281,20 @@ impl Config {
 
 impl TelegramConfig {
     pub(crate) fn validate_broker_endpoint(&self) -> Result<()> {
+        if self.conversation_catalog_source_cwd_aliases.len() > 16
+            || self
+                .conversation_catalog_source_cwd_aliases
+                .iter()
+                .any(|p| !p.is_absolute())
+        {
+            bail!("conversation catalog source cwd aliases must be at most 16 absolute paths");
+        }
+        if self.conversation_catalog_v1 && !self.trusted_broker {
+            bail!("conversation_catalog_v1 requires trusted_broker");
+        }
+        if self.conversation_catalog_attach_released && !self.conversation_catalog_v1 {
+            bail!("conversation_catalog_attach_released requires conversation_catalog_v1");
+        }
         if self.activity_send_v1 && (!self.trusted_broker || !self.activity_indicator) {
             bail!("activity_send_v1 requires trusted_broker and activity_indicator");
         }

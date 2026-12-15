@@ -68,6 +68,14 @@ impl TelegramClient {
         }
     }
 
+    pub async fn conversation_result(&self, result: &serde_json::Value) -> Result<()> {
+        let accepted: bool = self
+            .post("brazikaiConversationResult", Some(result))
+            .await?;
+        anyhow::ensure!(accepted, "broker did not accept conversation result");
+        Ok(())
+    }
+
     pub async fn get_me(&self) -> Result<User> {
         self.post::<(), User>("getMe", None).await
     }
@@ -1157,6 +1165,8 @@ struct ResponseParameters {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Update {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brazikai_conversation_control: Option<crate::conversation_control::Request>,
     #[serde(default)]
     pub brazikai_question_reply: Option<QuestionReply>,
     pub update_id: i64,

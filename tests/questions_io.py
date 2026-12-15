@@ -30,6 +30,7 @@ class Journey:
         self.lock = threading.RLock()
         self.updates = collections.deque()
         self.rpc, self.messages, self.answers, self.errors = [], [], [], []
+        self.catalog_results = []
         self.sequence, self.message_id, self.thread_sequence = 0, 500, 0
         self.finished = threading.Event()
         self.question = threading.Event()
@@ -78,6 +79,9 @@ class Journey:
                         result = [owner.updates.popleft()] if owner.updates else []
                     if not result:
                         time.sleep(.03)
+                elif method == 'brazikaiConversationResult':
+                    owner.catalog_results.append(payload)
+                    result = True
                 elif method == 'sendMessage':
                     with owner.lock:
                         owner.message_id += 1
@@ -274,6 +278,8 @@ import_desktop_history=false
                     'phase': 'final_answer', 'text': 'Plan completed with the exact native answers.'}})
                 finish()
             elif method == 'initialize': send({'id': request_id, 'result': {}})
+            elif self.mode.startswith('catalog_') and self.catalog_rpc(method, request_id, params, send):
+                pass
             elif method == 'collaborationMode/list':
                 send({'id': request_id, 'result': {'data': [] if self.mode == 'unsupported' else
                     [{'mode': 'plan'}, {'mode': 'default'}]}})
@@ -309,8 +315,86 @@ import_desktop_history=false
             elif method and request_id is not None:
                 send({'id': request_id, 'result': {}})
 
+    def catalog_rpc(self, method, request_id, params, send):
+        selected = '019b20a0-0000-7000-8000-000000000021'
+        thread = {'id':selected,'name':'Existing conversation','updatedAt':100,'cwd':None if self.mode=='catalog_chatgpt' else '/fixture/old-worktree' if self.mode=='catalog_alias' else str(self.root.resolve()),'status':{'type':'notLoaded'}}
+        if method=='thread/list':
+            assert params['currentAccountOnly'] is True and params['sortKey']=='updated_at'
+            assert 'appServer' in params['sourceKinds']
+            if self.mode=='catalog_alias': assert params['cwd']==[str(self.root.resolve()),'/fixture/old-worktree']
+            assert params.get('includedThreadIds', [selected])==[selected]
+            result={'data':[thread],'nextCursor':None}
+        elif method=='thread/read':
+            assert params=={'threadId':selected,'includeTurns':False}
+            result={'thread':thread}
+        elif method=='thread/turns/list':
+            assert params['threadId']==selected and params['itemsView']=='full'
+            result={'data':[{'id':'prior','itemsView':'full','items':[{'id':'u','type':'userMessage','content':[{'type':'text','text':'Earlier question'}]},{'id':'r','type':'reasoning','content':['private internal']},{'id':'a','type':'agentMessage','text':'Earlier public answer'}]}],'nextCursor':None}
+        elif method=='thread/resume':
+            assert params['threadId']==selected and params['excludeTurns'] is True
+            assert params['cwd']==str(self.root.resolve())
+            if self.mode=='catalog_resume_error':
+                send({'id':request_id,'error':{'code':-32000,'message':'synthetic unavailable existing thread'}})
+                return True
+            result={'thread':{'id':selected,'turns':[]},'model':'fixture-model'}
+        elif method=='turn/start':
+            assert params['threadId']==selected
+            send({'id':request_id,'result':{'turn':{'id':'continued-turn'}}})
+            send({'method':'turn/started','params':{'threadId':selected,'turn':{'id':'continued-turn'}}})
+            send({'method':'item/completed','params':{'threadId':selected,'turnId':'continued-turn','item':{'type':'agentMessage','id':'continued','phase':'final_answer','text':'Continued existing conversation.'}}})
+            send({'method':'turn/completed','params':{'threadId':selected,'turn':{'id':'continued-turn','status':'completed'}}})
+            self.finished.set()
+            return True
+        else:
+            return False
+        send({'id':request_id,'result':result})
+        return True
+
+
+def catalog_scenario(binary, mode):
+    j=Journey(binary,mode)
+    selected='019b20a0-0000-7000-8000-000000000021'
+    j.config.write_text(j.config.read_text().replace('[telegram]', '[telegram]\ntrusted_broker=true\nconversation_catalog_v1=true\nconversation_catalog_attach_released=true'+('\nconversation_catalog_provider="chatgpt"' if mode=='catalog_chatgpt' else '')+('\nconversation_catalog_source_cwd_aliases=["/fixture/old-worktree"]' if mode=='catalog_alias' else '')))
+    def control(kind,params):
+        with j.lock:
+            j.sequence+=1
+            nonce='fixture-'+str(j.sequence)
+            j.updates.append({'update_id':j.sequence,'message':{'message_id':0,'message_thread_id':7,'from':{'id':100,'is_bot':False,'first_name':'Fixture'},'chat':{'id':100,'type':'private'},'text':''},'brazikai_conversation_control':{'version':1,'requestNonce':nonce,'scope':'100:7','kind':kind,'params':params}})
+        j.wait(lambda:any(r['requestNonce']==nonce for r in j.catalog_results))
+        return next(r for r in j.catalog_results if r['requestNonce']==nonce)
+    try:
+        j.start()
+        listing=control('list',{'limit':8})
+        assert 'result' in listing, (listing,j.rpc)
+        assert listing['result']['data'][0]['status']=='unknown'
+        assert listing['result']['data'][0]['canAttach'] is True
+        history=control('history',{'id':selected,'limit':6})
+        assert [x['role'] for x in history['result']['data']]==['user','assistant']
+        assert history['result']['complete'] is True and 'private internal' not in json.dumps(history)
+        assert j.row('SELECT count(*) FROM sessions')==[(0,)]
+        assert not [r for r in j.rpc if r.get('method') in ('thread/start','thread/resume','turn/start')]
+        for _ in range(2):
+            attached=control('attach',{'id':selected})
+            assert attached['result']=={'id':selected,'scope':'100:7','status':'attached'}, attached
+        assert j.row('SELECT codex_thread_id,manual_generation,question_epoch FROM sessions')==[(selected,1,1)]
+        assert not [r for r in j.rpc if r.get('method') in ('thread/start','turn/start')]
+        j.admit('Continue the existing conversation')
+        if mode=='catalog_resume_error':
+            j.wait(lambda:j.row('SELECT status FROM incoming_updates ORDER BY update_id DESC LIMIT 1')==[('undetermined',)])
+            assert not [r for r in j.rpc if r.get('method') in ('thread/start','turn/start')]
+        else:
+            j.wait(lambda:j.row('SELECT status FROM turns')==[('completed',)])
+            assert len([r for r in j.rpc if r.get('method')=='turn/start'])==1
+        assert j.row('SELECT codex_thread_id FROM sessions')==[(selected,)]
+        assert not [r for r in j.rpc if r.get('method') in ('thread/start','thread/fork')]
+        print(json.dumps({'scenario':mode,'read_only_no_session':True,'public_history':True,'exact_id_attached':True,'idempotent_epoch':True,'new_threads':0,'turns_started':0 if mode=='catalog_resume_error' else 1}),flush=True)
+    finally:
+        j.close()
+
 
 def scenario(binary, mode):
+    if mode.startswith('catalog_'):
+        return catalog_scenario(binary,mode)
     if mode == 'broker_material':
         j = Journey(binary, 'roundtrip')
         j.config.write_text(j.config.read_text().replace('[telegram]', '[telegram]\ntrusted_broker=true'))
@@ -530,7 +614,7 @@ def scenario(binary, mode):
 
 if __name__ == '__main__':
     binary = str(pathlib.Path(sys.argv[1]).resolve())
-    for mode in sys.argv[2:] or ['broker_material','implicit_reply','force_reply','roundtrip','async','numeric','long','two_topics','default','cancel','stop','secret','restart','restart_gap','disconnect','unsupported','wrong_receipt','reopen_failure','question_send_failure','answer_store_failure','receipt_store_failure','initial_send_failure','initial_receipt_store_failure']:
+    for mode in sys.argv[2:] or ['catalog_roundtrip','catalog_alias','catalog_resume_error','catalog_chatgpt','broker_material','implicit_reply','force_reply','roundtrip','async','numeric','long','two_topics','default','cancel','stop','secret','restart','restart_gap','disconnect','unsupported','wrong_receipt','reopen_failure','question_send_failure','answer_store_failure','receipt_store_failure','initial_send_failure','initial_receipt_store_failure']:
         scenario(binary, mode)
 
     if len(sys.argv)==2:

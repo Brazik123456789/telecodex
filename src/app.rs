@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 mod activity;
 mod auth;
+mod conversation_control;
 mod forum;
 mod icons;
 mod io;
@@ -413,6 +414,10 @@ impl App {
     }
 
     async fn process_update(&self, update: crate::telegram::Update) -> Result<()> {
+        // A typed control can never fall through into questions, commands or prompts.
+        if update.brazikai_conversation_control.is_some() {
+            return self.process_conversation_control(&update).await;
+        }
         update.validate_broker_batch(self.shared.config.telegram.trusted_broker)?;
         if update.brazikai_question_reply.is_some()
             && (!self.shared.config.telegram.trusted_broker

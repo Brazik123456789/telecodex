@@ -1491,6 +1491,17 @@ pub(super) fn resolve_session_codex_binding_from_history(
     if session.force_fresh_thread || !shared.config.codex.auto_attach_latest_history {
         return Ok(session);
     }
+    if let Some(id) = session.codex_thread_id.as_deref() {
+        if shared
+            .store
+            .bot_state_value(&format!("catalog_binding:{}", session.id))?
+            .as_deref()
+            == Some(id)
+        {
+            // Explicit existing-ID attachment must never auto-switch to latest local history.
+            return Ok(session);
+        }
+    }
     let codex_home = default_codex_home();
     if let Some(thread_id) = session.codex_thread_id.as_deref() {
         if crate::codex_history::is_thread_active(&codex_home, thread_id)? {

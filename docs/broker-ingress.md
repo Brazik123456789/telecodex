@@ -37,3 +37,11 @@ protocol `brazikai-broker`, batch version 1 and the audio feature flag before
 loading a configuration or accessing credentials. A broker launcher must verify
 this capability and a qualified binary SHA256 before activation. A legacy binary
 that merely ignores unknown TOML/Update fields is not compatible.
+
+
+## Каталог существующих разговоров (Issue #21)
+
+Отдельный opt-in `telegram.conversation_catalog_v1=true` требует
+`trusted_broker=true`. Capability `conversation_catalog_protocols:[1]` с
+`conversation_catalog_default:0` не включает функцию автоматически.
+Полный wire и ограничения — [conversation-catalog.md](conversation-catalog.md).
