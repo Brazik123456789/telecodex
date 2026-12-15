@@ -1432,7 +1432,7 @@ fn normalizes_history_lines_that_already_use_quote_prefixes() {
     }]);
 
     assert!(preview.contains(
-        "<blockquote><b>Codex</b>\nrepo (&#x2F;home&#x2F;s&#x2F;projects&#x2F;repo)</blockquote>"
+        "<blockquote><b>Codex</b>\nrepo (<code>&#x2F;home&#x2F;s&#x2F;projects&#x2F;repo</code>)</blockquote>"
     ));
 }
 

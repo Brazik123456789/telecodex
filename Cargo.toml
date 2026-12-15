@@ -16,6 +16,7 @@ dotenvy = "0.15.7"
 futures-util = "0.3.31"
 html-escape = "0.2.13"
 libc = "0.2.183"
+pulldown-cmark = { version = "=0.13.6", default-features = false }
 regex = "1.11.1"
 reqwest = { version = "0.12.24", default-features = false, features = ["charset", "http2", "json", "multipart", "rustls-tls", "stream"] }
 rusqlite = { version = "0.37.0", features = ["bundled"] }
@@ -31,6 +32,7 @@ toml = "0.9.7"
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.20", features = ["env-filter", "fmt"] }
 transcribe-rs = { version = "0.3.0", features = ["onnx"], optional = true }
+unicode-segmentation = "=1.12.0"
 uuid = { version = "1.18.1", features = ["serde", "v5", "v7"] }
 
 [features]

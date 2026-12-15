@@ -124,27 +124,33 @@ pub(super) async fn send_markdown_message(
     markdown: &str,
     reply_markup: Option<InlineKeyboardMarkup>,
 ) -> Result<Message> {
-    let html = render_markdown_to_html(markdown);
-    let mut request = SendMessage::html(chat_id, thread_id, html);
-    request.reply_markup = reply_markup.clone();
-    match telegram.send_message(request).await {
-        Ok(message) => Ok(message),
-        Err(error) => {
-            if is_message_thread_not_found(&error) && thread_id.unwrap_or_default() != 0 {
-                let fallback = html_escape::encode_safe(markdown).to_string();
-                let mut fallback_request = SendMessage::html(chat_id, None, fallback);
+    let mut last = None;
+    for chunk in render_markdown_chunks(markdown, 4096) {
+        let mut request = SendMessage::html(chat_id, thread_id, chunk.html);
+        request.reply_markup = reply_markup.clone();
+        let message = match telegram.send_message(request).await {
+            Ok(message) => message,
+            Err(error) => {
+                let fallback = html_escape::encode_safe(&chunk.plain).to_string();
+                let fallback_thread =
+                    if is_message_thread_not_found(&error) && thread_id.unwrap_or_default() != 0 {
+                        None
+                    } else {
+                        thread_id
+                    };
+                let mut fallback_request = SendMessage::html(chat_id, fallback_thread, fallback);
                 fallback_request.reply_markup = reply_markup.clone();
-                return telegram.send_message(fallback_request).await;
+                telegram
+                    .send_message(fallback_request)
+                    .await
+                    .with_context(|| {
+                        format!("failed to send message after html fallback: {error:#}")
+                    })?
             }
-            let fallback = html_escape::encode_safe(markdown).to_string();
-            let mut fallback_request = SendMessage::html(chat_id, thread_id, fallback);
-            fallback_request.reply_markup = reply_markup;
-            telegram
-                .send_message(fallback_request)
-                .await
-                .with_context(|| format!("failed to send message after html fallback: {error:#}"))
-        }
+        };
+        last = Some(message);
     }
+    last.context("empty Telegram message")
 }
 
 pub(super) async fn request_telegram_approval(
