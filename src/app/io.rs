@@ -152,47 +152,11 @@ impl App {
         thread_id: Option<i64>,
         markdown: &str,
     ) -> Result<()> {
-        let html = render_markdown_to_html(markdown);
-        match self
-            .shared
-            .telegram
-            .send_message(SendMessage::html(chat_id, thread_id, html))
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(error) => {
-                if should_drop_telegram_rate_limited_send(&error) {
-                    tracing::warn!("dropping status send due to Telegram rate limit");
-                    return Ok(());
-                }
-                if self
-                    .retry_status_without_missing_thread(chat_id, thread_id, markdown, &error)
-                    .await?
-                {
-                    return Ok(());
-                }
-                let fallback = html_escape::encode_safe(markdown).to_string();
-                match self
-                    .shared
-                    .telegram
-                    .send_message(SendMessage::html(chat_id, thread_id, fallback))
-                    .await
-                {
-                    Ok(_) => {}
-                    Err(fallback_error)
-                        if should_drop_telegram_rate_limited_send(&fallback_error) =>
-                    {
-                        tracing::warn!("dropping fallback status send due to Telegram rate limit");
-                    }
-                    Err(fallback_error) => {
-                        return Err(fallback_error).with_context(|| {
-                            format!("failed to send status after html fallback: {error:#}")
-                        });
-                    }
-                }
-                Ok(())
-            }
+        for chunk in render_markdown_chunks(markdown, self.shared.config.max_text_chunk) {
+            self.send_html_status(chat_id, thread_id, &chunk.html, Some(&chunk.plain))
+                .await?;
         }
+        Ok(())
     }
 
     pub(super) async fn send_plain_status(

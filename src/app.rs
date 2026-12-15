@@ -54,7 +54,7 @@ use crate::{
     models::{
         AttachmentKind, LocalAttachment, SessionKey, TelegramMessageRef, TurnRequest, UserRole,
     },
-    render::{render_markdown_to_html, split_text},
+    render::{render_markdown_chunks, render_markdown_to_html, split_text},
     store::{INSTANCE_LOCK_LOST_ERROR, SessionDefaults, Store},
     telegram::{
         ChatAction, EditMessageText, InlineKeyboardButton, InlineKeyboardMarkup, Message,

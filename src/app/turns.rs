@@ -923,16 +923,13 @@ impl LiveTurnSink {
             return self.flush_draft(&visible_text).await.map(|_| true);
         }
 
-        let chunks = if force {
-            split_text(&visible_text, self.shared.config.max_text_chunk)
-        } else {
-            vec![truncate_for_live_update(
-                &visible_text,
-                self.shared.config.max_text_chunk,
-            )]
-        };
-        for (idx, chunk) in chunks.iter().enumerate() {
-            let html = render_markdown_to_html(chunk);
+        let mut chunks = render_markdown_chunks(&visible_text, self.shared.config.max_text_chunk);
+        if !force {
+            chunks.truncate(1);
+        }
+        for (idx, rendered) in chunks.iter().enumerate() {
+            let chunk = &rendered.plain;
+            let html = rendered.html.clone();
             if let Some(existing) = self.messages.get(idx).cloned() {
                 if !self.edit_message(existing, chunk, &html).await? {
                     return Ok(false);
@@ -978,8 +975,14 @@ impl LiveTurnSink {
         let Some(draft_id) = self.draft_id else {
             return Ok(());
         };
-        let draft_text = truncate_for_live_update(visible_text, self.shared.config.max_text_chunk);
-        let html = render_markdown_to_html(&draft_text);
+        let Some(rendered) =
+            render_markdown_chunks(visible_text, self.shared.config.max_text_chunk)
+                .into_iter()
+                .next()
+        else {
+            return Ok(());
+        };
+        let html = rendered.html;
         match self
             .shared
             .telegram
@@ -1080,6 +1083,7 @@ impl LiveTurnSink {
     }
 }
 
+#[cfg(test)]
 pub(super) fn truncate_for_live_update(text: &str, max_len: usize) -> String {
     if max_len == 0 {
         return String::new();
