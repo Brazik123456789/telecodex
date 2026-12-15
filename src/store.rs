@@ -620,8 +620,10 @@ impl Store {
         }
         let held:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM incoming_updates
             WHERE update_id!=?3 AND status IN ('received','processing','queued','steering','answering','started','undetermined')
-            AND json_extract(payload_json,'$.message.chat.id')=?1
-            AND COALESCE(json_extract(payload_json,'$.message.message_thread_id'),0)=?2
+            AND COALESCE(json_extract(payload_json,'$.message.chat.id'),
+                         json_extract(payload_json,'$.callback_query.message.chat.id'))=?1
+            AND COALESCE(json_extract(payload_json,'$.message.message_thread_id'),
+                         json_extract(payload_json,'$.callback_query.message.message_thread_id'),0)=?2
             AND json_extract(payload_json,'$.brazikai_conversation_control') IS NULL)",params![key.chat_id,key.thread_id,update_id],|r|r.get(0))?;
         if held {
             return Ok("unknown");
@@ -1429,6 +1431,86 @@ mod tests {
                 .as_deref(),
             Some("exact")
         );
+    }
+
+    #[test]
+    fn catalog_attach_preserves_unknown_callback_after_original_turn_completes() {
+        for topic in [Some(7), None] {
+            let tmp = NamedTempFile::new().unwrap();
+            let store = Store::open(tmp.path(), &[100], &defaults()).unwrap();
+            let key = SessionKey::new(100, topic);
+            let session = store.ensure_session(key, 100, &defaults()).unwrap();
+            assert_eq!(
+                store
+                    .attach_catalog_thread(key, 100, "origin", 0, true)
+                    .unwrap(),
+                "attached"
+            );
+            let original = store
+                .record_turn_started(
+                    session.id,
+                    &TurnRequest {
+                        session_key: key,
+                        from_user_id: 100,
+                        prompt: "original question".into(),
+                        runtime_instructions: None,
+                        attachments: vec![],
+                        review_mode: None,
+                        override_search_mode: None,
+                    },
+                )
+                .unwrap();
+            store.set_session_busy(key, true).unwrap();
+            let callback:crate::telegram::Update=serde_json::from_value(serde_json::json!({
+                "update_id":1,"callback_query":{"id":"fixture-callback","from":{"id":100,"is_bot":false,"first_name":"Fixture"},"data":"answer","message":{"message_id":50,"message_thread_id":topic,"chat":{"id":100,"type":"private"},"text":"question"}}
+            })).unwrap();
+            store.admit_update(&callback).unwrap();
+            store.begin_update(1).unwrap();
+            // Dispatch failed before linking a native answer/turn; uncertainty survives completion.
+            store.finish_update_dispatch(1, false).unwrap();
+            store
+                .record_turn_finished(original, "completed", Some("completed original"))
+                .unwrap();
+            store.set_session_busy(key, false).unwrap();
+            assert_eq!(
+                store.turn_status(original).unwrap().as_deref(),
+                Some("completed")
+            );
+            assert_eq!(
+                store
+                    .attach_catalog_thread(key, 100, "replacement", 2, true)
+                    .unwrap(),
+                "unknown"
+            );
+            let conn = store.conn.lock().unwrap();
+            let binding:(String,i64,i64,bool)=conn.query_row("SELECT codex_thread_id,manual_generation,question_epoch,busy FROM sessions WHERE id=?1",params![session.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+            assert_eq!(binding, ("origin".into(), 1, 1, false));
+            let input: (String, Option<i64>) = conn
+                .query_row(
+                    "SELECT status,turn_id FROM incoming_updates WHERE update_id=1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(input, ("undetermined".into(), None));
+            drop(conn);
+            // Uncertainty is scoped to its exact callback anchor, never a global fence.
+            for other in [SessionKey::new(100, Some(8)), SessionKey::new(200, topic)] {
+                store.ensure_session(other, 100, &defaults()).unwrap();
+                assert_eq!(
+                    store
+                        .attach_catalog_thread(
+                            other,
+                            100,
+                            &format!("other-{}:{}", other.chat_id, other.thread_id),
+                            2,
+                            true
+                        )
+                        .unwrap(),
+                    "attached"
+                );
+            }
+        }
     }
 
     #[test]
