@@ -167,9 +167,22 @@ pub(super) async fn process_turn(
         }),
         None => true,
     };
+    let catalog_bound = match session.codex_thread_id.as_deref() {
+        Some(id) => {
+            shared
+                .store
+                .bot_state_value(&format!("catalog_binding:{}", session.id))?
+                .as_deref()
+                == Some(id)
+        }
+        None => false,
+    };
+    let runner = shared
+        .codex
+        .clone()
+        .with_exact_existing_resume(catalog_bound);
     let run =
-        shared
-            .codex
+        runner
             .run_turn(&session, &runtime_request, cancel.clone(), steer_rx, {
                 let sink = sink.clone();
                 let shared = shared.clone();
