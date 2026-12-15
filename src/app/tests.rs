@@ -81,6 +81,10 @@ impl Drop for CodexHomeGuard {
 fn sample_config(db_path: PathBuf, default_cwd: PathBuf) -> Config {
     Config {
         telegram: crate::config::TelegramConfig {
+            conversation_catalog_v1: false,
+            conversation_catalog_provider: Default::default(),
+            conversation_catalog_source_cwd_aliases: vec![],
+            conversation_catalog_attach_released: false,
             questions_v2: false,
             question_retention_v1: false,
             question_retention_issuer_installation: None,
@@ -2266,5 +2270,29 @@ async fn unbound_rename_reports_topic_failure_and_applies_latest_name_after_bind
     assert_eq!(
         native["params"],
         serde_json::json!({"threadId":"first-bound-thread","name":"Latest name"})
+    );
+}
+
+#[tokio::test]
+async fn catalog_controls_reject_untrusted_owner_and_scope_before_prompt_or_io() {
+    let (mut app, _db) = sample_app();
+    let mut update:crate::telegram::Update=serde_json::from_value(serde_json::json!({"update_id":1,"message":{"message_id":0,"from":{"id":100,"is_bot":false,"first_name":"Fixture"},"chat":{"id":100,"type":"private"},"message_thread_id":7,"text":"never execute"},"brazikai_conversation_control":{"version":1,"requestNonce":"fixture","scope":"100:7","kind":"list","params":{}}})).unwrap();
+    assert!(app.process_update(update.clone()).await.is_err());
+    let shared = Arc::get_mut(&mut app.shared).unwrap();
+    shared.config.telegram.trusted_broker = true;
+    shared.config.telegram.conversation_catalog_v1 = true;
+    shared.config.startup_admin_ids = vec![100];
+    update.brazikai_conversation_control.as_mut().unwrap().scope = "100:8".into();
+    assert!(app.process_update(update.clone()).await.is_err());
+    update.brazikai_conversation_control.as_mut().unwrap().scope = "100:7".into();
+    update.message.as_mut().unwrap().from.as_mut().unwrap().id = 101;
+    assert!(app.process_update(update).await.is_err());
+    assert!(app.workers.lock().await.is_empty());
+    assert!(
+        app.shared
+            .store
+            .get_session(SessionKey::new(100, Some(7)))
+            .unwrap()
+            .is_none()
     );
 }

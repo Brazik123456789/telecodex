@@ -600,6 +600,60 @@ impl Store {
         self.update_session_field(key,"UPDATE sessions SET manual_generation=manual_generation+1,question_epoch=question_epoch+CASE WHEN codex_thread_id IS NOT ?3 THEN 1 ELSE 0 END,codex_thread_id=?3,force_fresh_thread=0,updated_at=?4 WHERE chat_id=?1 AND thread_id=?2",params![key.chat_id,key.thread_id,codex_thread_id,now_string()])
     }
 
+    /// Commit a verified catalog attachment with all local fences in one transaction.
+    /// A retry of an acknowledged exact binding is idempotent and keeps its epoch.
+    pub fn attach_catalog_thread(
+        &self,
+        key: SessionKey,
+        user: i64,
+        id: &str,
+        update_id: i64,
+        commit: bool,
+    ) -> Result<&'static str> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let (session_id,owner,busy,current):(i64,i64,bool,Option<String>)=tx.query_row(
+            "SELECT id,creator_user_id,busy,codex_thread_id FROM sessions WHERE chat_id=?1 AND thread_id=?2",
+            params![key.chat_id,key.thread_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        if owner != user {
+            return Err(anyhow!("catalog session owner mismatch"));
+        }
+        let held:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM incoming_updates
+            WHERE update_id!=?3 AND status IN ('received','processing','queued','steering','answering','started','undetermined')
+            AND COALESCE(json_extract(payload_json,'$.message.chat.id'),
+                         json_extract(payload_json,'$.callback_query.message.chat.id'))=?1
+            AND COALESCE(json_extract(payload_json,'$.message.message_thread_id'),
+                         json_extract(payload_json,'$.callback_query.message.message_thread_id'),0)=?2
+            AND json_extract(payload_json,'$.brazikai_conversation_control') IS NULL)",params![key.chat_id,key.thread_id,update_id],|r|r.get(0))?;
+        if held {
+            return Ok("unknown");
+        }
+        let running: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM turns WHERE session_id=?1 AND status='running')",
+            params![session_id],
+            |r| r.get(0),
+        )?;
+        if busy || running {
+            return Ok("busy");
+        }
+        let duplicate: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE codex_thread_id=?1 AND id!=?2)",
+            params![id, session_id],
+            |r| r.get(0),
+        )?;
+        if duplicate {
+            return Ok("unsupported");
+        }
+        if commit && current.as_deref() != Some(id) {
+            tx.execute("UPDATE sessions SET manual_generation=manual_generation+1,question_epoch=question_epoch+1,codex_thread_id=?3,force_fresh_thread=0,last_assistant_text=NULL,updated_at=?4 WHERE chat_id=?1 AND thread_id=?2",params![key.chat_id,key.thread_id,id,now_string()])?;
+        }
+        if commit {
+            tx.execute("INSERT INTO bot_state(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![format!("catalog_binding:{session_id}"),id])?;
+        }
+        tx.commit()?;
+        Ok("attached")
+    }
+
     pub fn set_session_title(&self, key: SessionKey, session_title: Option<&str>) -> Result<()> {
         self.update_session_field(
             key,
@@ -1296,6 +1350,167 @@ mod tests {
             }
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn catalog_binding_is_idempotent_durable_and_fenced() {
+        let tmp = NamedTempFile::new().unwrap();
+        let key = SessionKey::new(100, Some(7));
+        let store = Store::open(tmp.path(), &[100], &defaults()).unwrap();
+        let session = store.ensure_session(key, 100, &defaults()).unwrap();
+        assert!(
+            store
+                .attach_catalog_thread(key, 101, "exact", 0, true)
+                .is_err()
+        );
+        store.set_session_busy(key, true).unwrap();
+        assert_eq!(
+            store
+                .attach_catalog_thread(key, 100, "exact", 0, true)
+                .unwrap(),
+            "busy"
+        );
+        store.set_session_busy(key, false).unwrap();
+        let input = input(1, 100, "queued input");
+        store.admit_update(&input).unwrap();
+        assert_eq!(
+            store
+                .attach_catalog_thread(key, 100, "exact", 0, true)
+                .unwrap(),
+            "unknown"
+        );
+        store.begin_update(1).unwrap();
+        store.finish_update_dispatch(1, true).unwrap();
+        assert_eq!(
+            store
+                .attach_catalog_thread(key, 100, "exact", 0, true)
+                .unwrap(),
+            "attached"
+        );
+        assert_eq!(
+            store
+                .attach_catalog_thread(key, 100, "exact", 0, true)
+                .unwrap(),
+            "attached"
+        );
+        let epochs: (i64, i64) = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT manual_generation,question_epoch FROM sessions WHERE id=?1",
+                params![session.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(epochs, (1, 1));
+        let other = SessionKey::new(200, Some(7));
+        store.ensure_session(other, 100, &defaults()).unwrap();
+        assert_eq!(
+            store
+                .attach_catalog_thread(other, 100, "exact", 0, true)
+                .unwrap(),
+            "unsupported"
+        );
+        store.release_instance_lock().unwrap();
+        drop(store);
+        let store = Store::open(tmp.path(), &[100], &defaults()).unwrap();
+        assert_eq!(
+            store
+                .get_session(key)
+                .unwrap()
+                .unwrap()
+                .codex_thread_id
+                .as_deref(),
+            Some("exact")
+        );
+        assert_eq!(
+            store
+                .bot_state_value(&format!("catalog_binding:{}", session.id))
+                .unwrap()
+                .as_deref(),
+            Some("exact")
+        );
+    }
+
+    #[test]
+    fn catalog_attach_preserves_unknown_callback_after_original_turn_completes() {
+        for topic in [Some(7), None] {
+            let tmp = NamedTempFile::new().unwrap();
+            let store = Store::open(tmp.path(), &[100], &defaults()).unwrap();
+            let key = SessionKey::new(100, topic);
+            let session = store.ensure_session(key, 100, &defaults()).unwrap();
+            assert_eq!(
+                store
+                    .attach_catalog_thread(key, 100, "origin", 0, true)
+                    .unwrap(),
+                "attached"
+            );
+            let original = store
+                .record_turn_started(
+                    session.id,
+                    &TurnRequest {
+                        session_key: key,
+                        from_user_id: 100,
+                        prompt: "original question".into(),
+                        runtime_instructions: None,
+                        attachments: vec![],
+                        review_mode: None,
+                        override_search_mode: None,
+                    },
+                )
+                .unwrap();
+            store.set_session_busy(key, true).unwrap();
+            let callback:crate::telegram::Update=serde_json::from_value(serde_json::json!({
+                "update_id":1,"callback_query":{"id":"fixture-callback","from":{"id":100,"is_bot":false,"first_name":"Fixture"},"data":"answer","message":{"message_id":50,"message_thread_id":topic,"chat":{"id":100,"type":"private"},"text":"question"}}
+            })).unwrap();
+            store.admit_update(&callback).unwrap();
+            store.begin_update(1).unwrap();
+            // Dispatch failed before linking a native answer/turn; uncertainty survives completion.
+            store.finish_update_dispatch(1, false).unwrap();
+            store
+                .record_turn_finished(original, "completed", Some("completed original"))
+                .unwrap();
+            store.set_session_busy(key, false).unwrap();
+            assert_eq!(
+                store.turn_status(original).unwrap().as_deref(),
+                Some("completed")
+            );
+            assert_eq!(
+                store
+                    .attach_catalog_thread(key, 100, "replacement", 2, true)
+                    .unwrap(),
+                "unknown"
+            );
+            let conn = store.conn.lock().unwrap();
+            let binding:(String,i64,i64,bool)=conn.query_row("SELECT codex_thread_id,manual_generation,question_epoch,busy FROM sessions WHERE id=?1",params![session.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).unwrap();
+            assert_eq!(binding, ("origin".into(), 1, 1, false));
+            let input: (String, Option<i64>) = conn
+                .query_row(
+                    "SELECT status,turn_id FROM incoming_updates WHERE update_id=1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(input, ("undetermined".into(), None));
+            drop(conn);
+            // Uncertainty is scoped to its exact callback anchor, never a global fence.
+            for other in [SessionKey::new(100, Some(8)), SessionKey::new(200, topic)] {
+                store.ensure_session(other, 100, &defaults()).unwrap();
+                assert_eq!(
+                    store
+                        .attach_catalog_thread(
+                            other,
+                            100,
+                            &format!("other-{}:{}", other.chat_id, other.thread_id),
+                            2,
+                            true
+                        )
+                        .unwrap(),
+                    "attached"
+                );
+            }
+        }
     }
 
     #[test]

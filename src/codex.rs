@@ -37,6 +37,7 @@ pub struct CodexRunner {
     binary: PathBuf,
     shared_app_server: bool,
     question_retention: bool,
+    exact_existing_resume: bool,
 }
 pub struct RunSummary {
     pub codex_thread_id: Option<String>,
@@ -256,10 +257,15 @@ impl CodexRunner {
             binary,
             shared_app_server: false,
             question_retention: false,
+            exact_existing_resume: false,
         }
     }
     pub fn with_shared_app_server(mut self, shared: bool) -> Self {
         self.shared_app_server = shared;
+        self
+    }
+    pub fn with_exact_existing_resume(mut self, enabled: bool) -> Self {
+        self.exact_existing_resume = enabled;
         self
     }
     pub fn with_question_retention(mut self, enabled: bool) -> Self {
@@ -378,6 +384,43 @@ impl CodexRunner {
         }
         Ok(models)
     }
+    /// Catalog uses this runner's existing binary/home/transport. No model turn.
+    pub async fn conversation_read(&self, method: &str, params: Value) -> Result<Value> {
+        anyhow::ensure!(
+            matches!(method, "thread/list" | "thread/read" | "thread/turns/list"),
+            "unsupported conversation read"
+        );
+        self.conversation_rpc(method, params).await
+    }
+
+    /// ChatGPT adapter adoption resolves the verified remote conversation, never sends text.
+    pub async fn conversation_adopt(&self, id: &str, cwd: &Path) -> Result<()> {
+        let response = self
+            .conversation_rpc(
+                "thread/resume",
+                json!({"threadId":id,"cwd":cwd,"excludeTurns":true}),
+            )
+            .await?;
+        anyhow::ensure!(
+            response.pointer("/thread/id").and_then(Value::as_str) == Some(id),
+            "conversation adoption returned another ID"
+        );
+        Ok(())
+    }
+
+    async fn conversation_rpc(&self, method: &str, params: Value) -> Result<Value> {
+        tokio::time::timeout(Duration::from_secs(12), async {
+            let mut process = AppServerProcess::spawn(&self.binary, self.shared_app_server).await?;
+            process.initialize().await?;
+            let id = process.send_request(method, params).await?;
+            let response = process.await_response(id).await?;
+            process.shutdown().await?;
+            Ok(response)
+        })
+        .await
+        .context("conversation operation timed out")?
+    }
+
     pub async fn set_thread_name(&self, thread_id: &str, name: &str) -> Result<()> {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let mut process = AppServerProcess::spawn(&self.binary, self.shared_app_server).await?;
@@ -531,7 +574,9 @@ where
             );
         }
     }
-    let (thread_id, native_model) = process.start_or_resume_thread(session, request).await?;
+    let (thread_id, native_model) = process
+        .start_or_resume_thread(session, request, runner.exact_existing_resume)
+        .await?;
     let mut effective_session = session.clone();
     effective_session.model = session.model.clone().or(native_model);
     if session.collaboration_mode.is_some() && effective_session.model.is_none() {
@@ -1176,6 +1221,21 @@ fn build_app_server_command(binary: &Path) -> CommandSpec {
     }
 }
 
+// Native retention may return a proven successor; only catalog attachments pin an exact ID.
+fn validate_resume_identity(
+    expected: Option<&str>,
+    actual: &str,
+    catalog_bound: bool,
+) -> Result<()> {
+    if catalog_bound {
+        anyhow::ensure!(
+            expected == Some(actual),
+            "existing catalog thread resume returned a different ID; turn held"
+        );
+    }
+    Ok(())
+}
+
 fn build_thread_request(session: &SessionRecord, request: &TurnRequest) -> (&'static str, Value) {
     let developer_instructions = merge_instruction_sections(
         session.session_prompt.as_deref(),
@@ -1677,6 +1737,7 @@ impl AppServerProcess {
         &mut self,
         session: &SessionRecord,
         request: &TurnRequest,
+        exact_existing_resume: bool,
     ) -> Result<(String, Option<String>)> {
         let (method, params) = build_thread_request(session, request);
         let request_id = self.send_request(method, params).await?;
@@ -1687,6 +1748,11 @@ impl AppServerProcess {
             .and_then(Value::as_str)
             .map(str::to_string)
             .ok_or_else(|| anyhow!("app-server `{method}` response missing thread id"))?;
+        validate_resume_identity(
+            session.codex_thread_id.as_deref(),
+            &thread_id,
+            exact_existing_resume,
+        )?;
         let model = response
             .get("model")
             .and_then(Value::as_str)
@@ -2241,6 +2307,15 @@ while True:
             }),
             override_search_mode: None,
         }
+    }
+
+    #[test]
+    fn resume_identity_guard_pins_only_catalog_attachments() {
+        assert!(validate_resume_identity(Some("selected"), "other", true).is_err());
+        assert!(validate_resume_identity(Some("selected"), "selected", true).is_ok());
+        assert!(
+            validate_resume_identity(Some("origin"), "verified-retention-target", false).is_ok()
+        );
     }
 
     #[test]
