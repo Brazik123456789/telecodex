@@ -40,6 +40,12 @@ fn boundary(spans: &mut Vec<Span>, count: usize) {
         add(spans, &"\n".repeat(count.saturating_sub(existing)), &[]);
     }
 }
+fn add_destination(spans: &mut Vec<Span>, url: &str, marks: &[Mark]) {
+    add(spans, " (", marks);
+    // Code keeps an unsafe/unsupported model URL literal and non-clickable.
+    add(spans, url, &[Mark::Code]);
+    add(spans, ")", marks);
+}
 fn safe_url(value: &str) -> bool {
     reqwest::Url::parse(value).is_ok_and(|url| {
         matches!(url.scheme(), "http" | "https" | "tg" | "mailto")
@@ -99,10 +105,10 @@ fn parse(input: &str) -> Vec<Span> {
                             link_id += 1;
                             marks.push(Mark::Link(link_id, dest_url.into_string()));
                         } else {
-                            suffix = Some(format!(" ({dest_url})"));
+                            suffix = Some(dest_url.into_string());
                         }
                     }
-                    Tag::Image { dest_url, .. } => suffix = Some(format!(" ({dest_url})")),
+                    Tag::Image { dest_url, .. } => suffix = Some(dest_url.into_string()),
                     Tag::List(start) => {
                         boundary(&mut spans, 1);
                         lists.push(start);
@@ -125,10 +131,18 @@ fn parse(input: &str) -> Vec<Span> {
                 stack.push((saved, suffix));
             }
             Event::End(tag) => {
+                let code_destination = if matches!(tag, TagEnd::Link) {
+                    marks.iter().find_map(|mark| match mark {
+                        Mark::Link(id, url) if code_links.contains(id) => Some(url.clone()),
+                        _ => None,
+                    })
+                } else {
+                    None
+                };
                 if let Some((saved, suffix)) = stack.pop() {
                     marks = saved;
-                    if let Some(suffix) = suffix {
-                        add(&mut spans, &suffix, &marks);
+                    if let Some(destination) = suffix.or(code_destination) {
+                        add_destination(&mut spans, &destination, &marks);
                     }
                 }
                 if matches!(tag, TagEnd::List(_)) {
@@ -215,13 +229,38 @@ pub fn render_markdown_chunks(input: &str, limit: usize) -> Vec<RenderedChunk> {
             }
         }
     }
+    let mut last_links = HashMap::new();
+    for (index, span) in spans.iter().enumerate() {
+        for mark in &span.marks {
+            if let Mark::Link(id, _) = mark {
+                last_links.insert(*id, index);
+            }
+        }
+    }
+    let mut expanded = Vec::new();
+    for (index, span) in spans.into_iter().enumerate() {
+        let destinations: Vec<_> = span
+            .marks
+            .iter()
+            .filter_map(|mark| match mark {
+                Mark::Link(id, url) if link_lengths[id] > limit && last_links[id] == index => {
+                    Some(url.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        expanded.push(span);
+        for destination in destinations {
+            add_destination(&mut expanded, &destination, &[]);
+        }
+    }
     let mut chunks = Vec::new();
     let mut current = RenderedChunk {
         plain: String::new(),
         html: String::new(),
     };
     let mut started = Vec::new();
-    for span in spans {
+    for span in expanded {
         let marks: Vec<_> = span
             .marks
             .into_iter()
@@ -315,7 +354,7 @@ mod tests {
     fn leaves_local_markdown_links_as_text() {
         assert_eq!(
             render_markdown_to_html("[repo](/home/s/projects/repo)"),
-            "repo (&#x2F;home&#x2F;s&#x2F;projects&#x2F;repo)"
+            "repo (<code>&#x2F;home&#x2F;s&#x2F;projects&#x2F;repo</code>)"
         );
     }
     #[test]
@@ -386,12 +425,23 @@ mod tests {
         let chunks = render_markdown_chunks(&format!("[{label}](https://example.test)"), 4096);
         assert_eq!(
             chunks.iter().map(|c| c.plain.as_str()).collect::<String>(),
-            label
+            format!("{label} (https://example.test)")
         );
         assert!(
             chunks
                 .iter()
                 .all(|c| !c.html.contains("<a") && utf16_len(&c.plain) <= 4096)
         );
+    }
+    #[test]
+    fn link_code_and_unsafe_destinations_are_preserved_without_active_links() {
+        let rendered =
+            render_markdown_to_html("[hello `**literal**` world](https://example.test/?a=1&b=2)");
+        assert!(!rendered.contains("<a"));
+        assert!(rendered.contains("<code>**literal**</code>"));
+        assert!(rendered.contains("<code>https:&#x2F;&#x2F;example.test&#x2F;?a=1&amp;b=2</code>"));
+        let unsafe_link = render_markdown_to_html("[bad](javascript:alert(1))");
+        assert!(!unsafe_link.contains("<a"));
+        assert!(unsafe_link.contains("<code>javascript:alert(1)</code>"));
     }
 }
