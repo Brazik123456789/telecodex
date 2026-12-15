@@ -87,6 +87,7 @@ fn sample_config(db_path: PathBuf, default_cwd: PathBuf) -> Config {
             question_retention_issuer_worker: None,
             question_retention_issuer_provider: None,
             activity_indicator: false,
+            activity_send_v1: false,
             activity_provider: Default::default(),
             activity_host: Default::default(),
             trusted_broker: false,

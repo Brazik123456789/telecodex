@@ -266,3 +266,10 @@ lifecycle diagnostics before assertions on every normal fixture run. Ordinary
 unit/loopback qualification covers FIFO/pacing, lease drop/cancellation/expiry,
 no HTTP before permit, queued reanchor stop, own receipts, failure/final and
 startup cleanup. This is offline qualification, not live Telegram acceptance.
+
+
+Qualified initial/reanchor activity Send has a separate opt-in private protocol:
+[activity-send-v1.md](activity-send-v1.md). It retains per-operation uncertainty
+independently of current UI pointers. Paired BrazikAI cosmetic-ledger integration
+and final delivery qualification remain a separate gate; generic UNKNOWN is not
+relaxed by this native capability.

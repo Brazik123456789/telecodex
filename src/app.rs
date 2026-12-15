@@ -223,6 +223,7 @@ impl App {
 
     /// Initialize Telegram identity, persistent sessions and in-memory interaction state.
     pub async fn bootstrap(config: Config) -> Result<Self> {
+        config.telegram.validate_broker_endpoint()?;
         let token = config.telegram.resolve_token()?;
         let telegram = TelegramClient::new(token, config.telegram.api_base.clone());
         let me = telegram.get_me().await.context("telegram getMe failed")?;
@@ -231,6 +232,9 @@ impl App {
             if let Some(issuer) = config.telegram.retention_issuer()? {
                 telegram.require_question_retention(&issuer).await?;
             }
+        }
+        if config.telegram.activity_send_v1 {
+            telegram.require_activity_send_protocol().await?;
         }
         let handy_model_dir = detect_handy_parakeet_model_dir();
         let session_defaults = SessionDefaults::from(&config.codex);

@@ -38,6 +38,9 @@ pub struct TelegramConfig {
     /// Opt-in for a separately qualified transport with scoped deletion support.
     #[serde(default)]
     pub activity_indicator: bool,
+    /// Require qualified per-Send activity intent on a trusted broker only.
+    #[serde(default)]
+    pub activity_send_v1: bool,
     #[serde(default)]
     pub activity_provider: ActivityProvider,
     #[serde(default)]
@@ -258,7 +261,10 @@ impl Config {
 }
 
 impl TelegramConfig {
-    fn validate_broker_endpoint(&self) -> Result<()> {
+    pub(crate) fn validate_broker_endpoint(&self) -> Result<()> {
+        if self.activity_send_v1 && (!self.trusted_broker || !self.activity_indicator) {
+            bail!("activity_send_v1 requires trusted_broker and activity_indicator");
+        }
         if self.trusted_broker {
             let url = reqwest::Url::parse(&self.api_base)?;
             if url.scheme() != "http"
@@ -506,6 +512,25 @@ fn find_vendored_codex_exe(wrapper_path: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_send_v1_requires_explicit_trusted_activity_profile() {
+        let base =
+            "bot_token='synthetic'\napi_base='http://127.0.0.1:2999'\nactivity_send_v1=true\n";
+        for (trusted, activity, accepted) in [
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            let config: TelegramConfig = toml::from_str(&format!(
+                "{base}trusted_broker={trusted}\nactivity_indicator={activity}\n"
+            ))
+            .unwrap();
+            assert_eq!(config.validate_broker_endpoint().is_ok(), accepted);
+        }
+        let legacy: TelegramConfig = toml::from_str("bot_token='synthetic'").unwrap();
+        assert!(!legacy.activity_send_v1);
+    }
 
     #[test]
     fn portable_defaults_require_explicit_auxiliary_opt_in() {
