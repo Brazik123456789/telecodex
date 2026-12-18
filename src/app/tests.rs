@@ -95,6 +95,7 @@ fn sample_config(db_path: PathBuf, default_cwd: PathBuf) -> Config {
             activity_provider: Default::default(),
             activity_host: Default::default(),
             trusted_broker: false,
+            prepared_material_steer_v1: false,
             bot_token: Some("test-token".to_string()),
             bot_token_env: None,
             bot_token_file: None,

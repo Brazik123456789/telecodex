@@ -1185,6 +1185,52 @@ pub struct BrazikaiBatch {
 }
 
 impl Update {
+    /// This marker is routing eligibility only. The broker shim must authenticate the
+    /// signed material and exact native receipt before expanding it or writing upstream.
+    pub fn prepared_material_steer_prompt(&self, trusted: bool, enabled: bool) -> Option<String> {
+        if !enabled
+            || self.validate_broker_batch(trusted).is_err()
+            || self.brazikai_question_reply.is_some()
+            || self.brazikai_conversation_control.is_some()
+            || self.callback_query.is_some()
+        {
+            return None;
+        }
+        let batch = self.brazikai_batch.as_ref()?;
+        if batch.messages.len() != 1 {
+            return None;
+        }
+        let message = self.message.as_ref()?;
+        let value = serde_json::to_value(message).ok()?;
+        if value.as_object()?.iter().any(|(key, value)| {
+            !value.is_null()
+                && value.as_array().is_none_or(|array| !array.is_empty())
+                && !matches!(
+                    key.as_str(),
+                    "message_id" | "message_thread_id" | "from" | "chat" | "text"
+                )
+        }) {
+            return None;
+        }
+        let id = message
+            .text
+            .as_deref()?
+            .strip_prefix("Материалы пользователя\n[BRAZIKAI_MATERIAL_V1:")?
+            .strip_suffix(']')?;
+        if id.len() != 36
+            || !id.bytes().enumerate().all(|(i, c)| {
+                if [8, 13, 18, 23].contains(&i) {
+                    c == b'-'
+                } else {
+                    c.is_ascii_digit() || (b'a'..=b'f').contains(&c)
+                }
+            })
+        {
+            return None;
+        }
+        Some(material_prompt(&batch.messages))
+    }
+
     /// Validate every constituent before authentication, downloads or native side effects.
     pub fn validate_broker_batch(&self, trusted: bool) -> Result<()> {
         let Some(batch) = &self.brazikai_batch else {
@@ -2016,6 +2062,64 @@ mod broker_batch_tests {
         second.as_object_mut().unwrap().remove("text");
         second["caption"] = "/new".into();
         serde_json::json!({"update_id":1,"message":first,"brazikai_batch":{"version":1,"batch_id":"batch-1","messages":[first,second]}})
+    }
+    #[test]
+    fn prepared_steer_requires_exact_trusted_single_marker_envelope() {
+        let marker =
+            "Материалы пользователя\n[BRAZIKAI_MATERIAL_V1:12345678-1234-abcd-1234-123456789abc]";
+        let message = serde_json::json!({"message_id":1,"message_thread_id":7,
+            "chat":{"id":100,"type":"private"},"from":{"id":100,"is_bot":false,"first_name":"Owner"},"text":marker});
+        let value = serde_json::json!({"update_id":2,"message":message,"brazikai_batch":{"version":1,"batch_id":"batch-2","messages":[message]}});
+        let update: Update = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(
+            update.prepared_material_steer_prompt(true, true).unwrap(),
+            format!("[Telegram material 1]\n{marker}")
+        );
+        assert!(update.prepared_material_steer_prompt(false, true).is_none());
+        assert!(update.prepared_material_steer_prompt(true, false).is_none());
+        for (field, content) in [
+            ("text", serde_json::json!(format!("{marker}\n/stop"))),
+            ("caption", serde_json::json!("caption")),
+            ("forward_date", serde_json::json!(1)),
+            (
+                "reply_to_message",
+                serde_json::json!({"message_id":9,"text":"reply"}),
+            ),
+            (
+                "photo",
+                serde_json::json!([{"file_id":"file","width":1,"height":1}]),
+            ),
+        ] {
+            let mut bad = value.clone();
+            bad["message"][field] = content.clone();
+            bad["brazikai_batch"]["messages"][0][field] = content;
+            assert!(
+                serde_json::from_value::<Update>(bad)
+                    .unwrap()
+                    .prepared_material_steer_prompt(true, true)
+                    .is_none(),
+                "{field}"
+            );
+        }
+        let mut bad = value.clone();
+        bad["brazikai_batch"]["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(message);
+        assert!(
+            serde_json::from_value::<Update>(bad)
+                .unwrap()
+                .prepared_material_steer_prompt(true, true)
+                .is_none()
+        );
+        let mut bad = value;
+        bad.as_object_mut().unwrap().remove("brazikai_batch");
+        assert!(
+            serde_json::from_value::<Update>(bad)
+                .unwrap()
+                .prepared_material_steer_prompt(true, true)
+                .is_none()
+        );
     }
     #[test]
     fn broker_extension_is_opt_in_and_material_metadata_roundtrips() {
