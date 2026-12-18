@@ -50,7 +50,7 @@ use crate::{
     config::Config,
     limits::{
         LimitsSnapshot, default_codex_home, find_latest_limits_snapshot, format_limits_inline,
-        format_limits_summary,
+        format_limits_summary, format_local_limits,
     },
     models::{
         AttachmentKind, LocalAttachment, SessionKey, TelegramMessageRef, TurnRequest, UserRole,
@@ -1485,40 +1485,34 @@ impl App {
                     .await?;
                 }
                 BridgeCommand::Limits => {
-                    let auth_status = self.shared.codex.auth_status().await?;
-                    if auth_status.authenticated {
-                        if let Some(snapshot) = self.shared.codex.read_rate_limits().await? {
+                    let unavailable = match self.shared.codex.read_rate_limits().await {
+                        Ok(Some(snapshot)) => {
+                            let updated = chrono::Local::now().format("%d.%m.%Y %H:%M %:z");
                             self.send_status(
                                 message.chat.id,
                                 message.message_thread_id,
-                                &format_limits_summary(&snapshot),
+                                &format!(
+                                    "Источник: Codex API · обновлено {updated}.\n{}",
+                                    format_limits_summary(&snapshot)
+                                ),
                             )
                             .await?;
                             return Ok(());
                         }
-                    }
-                    if let Some(snapshot) = self.latest_limits_snapshot().await? {
-                        self.send_status(
-                            message.chat.id,
-                            message.message_thread_id,
-                            &format_limits_summary(&snapshot),
-                        )
-                        .await?;
-                    } else if auth_status.authenticated {
-                        self.send_status(
-                            message.chat.id,
-                            message.message_thread_id,
-                            "No local Codex limits snapshot found yet.",
-                        )
-                        .await?;
-                    } else {
-                        self.send_status(
-                            message.chat.id,
-                            message.message_thread_id,
-                            "Codex is not logged in and there is no cached local limits snapshot yet.\n\nUse `/login` first.",
-                        )
-                        .await?;
-                    }
+                        Ok(None) => "Codex API не вернул данные лимитов.",
+                        Err(_) => "Не удалось получить текущие лимиты Codex API.",
+                    };
+                    let fallback = match self.latest_limits_snapshot().await {
+                        Ok(Some(snapshot)) => format_local_limits(&snapshot),
+                        Ok(None) => "Локального снимка лимитов пока нет.".to_string(),
+                        Err(_) => "Локальный снимок лимитов недоступен.".to_string(),
+                    };
+                    self.send_status(
+                        message.chat.id,
+                        message.message_thread_id,
+                        &format!("{unavailable}\n{fallback}"),
+                    )
+                    .await?;
                 }
                 BridgeCommand::LaneCheck => {
                     self.handle_lane_check_command(message).await?;

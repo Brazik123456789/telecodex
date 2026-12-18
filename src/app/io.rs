@@ -377,7 +377,8 @@ impl App {
         }
 
         let codex_home = default_codex_home();
-        let snapshot = find_latest_limits_snapshot(&codex_home)?;
+        let snapshot =
+            tokio::task::spawn_blocking(move || find_latest_limits_snapshot(&codex_home)).await??;
         if let Some(snapshot) = snapshot.clone() {
             *cache = Some(CachedLimitsSnapshot {
                 fetched_at: Instant::now(),

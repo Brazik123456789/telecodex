@@ -10,8 +10,12 @@ use serde::Deserialize;
 
 const PROGRESS_BAR_WIDTH: usize = 8;
 
+// Retain the provider schema without exposing raw account metadata in summaries.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct LimitsSnapshot {
+    #[serde(skip)]
+    pub observed_at: Option<String>,
     #[serde(alias = "limitId")]
     pub limit_id: Option<String>,
     #[serde(alias = "limitName")]
@@ -78,40 +82,36 @@ pub fn find_latest_limits_snapshot(codex_home: &Path) -> Result<Option<LimitsSna
 }
 
 pub fn format_limits_summary(snapshot: &LimitsSnapshot) -> String {
-    let mut parts = Vec::new();
-    if let Some(primary) = &snapshot.primary {
-        if let Some(summary) = format_window_inline("5h", primary) {
-            parts.push(summary);
-        }
-    }
-    if let Some(secondary) = &snapshot.secondary {
-        if let Some(summary) = format_window_inline("7d", secondary) {
-            parts.push(summary);
-        }
-    }
+    let parts: Vec<_> = [&snapshot.primary, &snapshot.secondary]
+        .into_iter()
+        .flatten()
+        .filter_map(format_window_inline)
+        .collect();
     if parts.is_empty() {
-        let plan = snapshot.plan_type.as_deref().unwrap_or("unknown");
-        let limit_name = snapshot
-            .limit_name
-            .as_deref()
-            .or(snapshot.limit_id.as_deref())
-            .unwrap_or("codex");
-        let credits = snapshot
-            .credits
-            .as_ref()
-            .map(|value| format!(", credits `{value}`"))
-            .unwrap_or_default();
-        format!("Plan `{plan}` / `{limit_name}`{credits}. No local limit windows in snapshot.")
+        "Данные об окнах лимитов недоступны.".to_string()
     } else {
         parts.join("\n")
     }
 }
 
 pub fn format_limits_inline(snapshot: &LimitsSnapshot) -> Option<String> {
-    snapshot
-        .secondary
-        .as_ref()
-        .and_then(|window| format_window_inline("7d", window))
+    // Prefer the weekly window by actual duration, regardless of primary/secondary.
+    let windows = [&snapshot.primary, &snapshot.secondary];
+    windows
+        .into_iter()
+        .flatten()
+        .find(|window| window.window_minutes == Some(10080))
+        .or(snapshot.secondary.as_ref())
+        .or(snapshot.primary.as_ref())
+        .and_then(format_window_inline)
+}
+
+pub fn format_local_limits(snapshot: &LimitsSnapshot) -> String {
+    let freshness = snapshot.observed_at.as_deref().unwrap_or("неизвестна");
+    format!(
+        "Источник: локальная история Codex (резервные данные).\nДата снимка: {freshness}; данные могут устареть.\n{}",
+        format_limits_summary(snapshot)
+    )
 }
 
 fn collect_jsonl_files(root: &Path, files: &mut Vec<(PathBuf, SystemTime)>) -> Result<()> {
@@ -134,31 +134,38 @@ fn collect_jsonl_files(root: &Path, files: &mut Vec<(PathBuf, SystemTime)>) -> R
     Ok(())
 }
 
-fn format_window_inline(label: &str, window: &RateLimitWindow) -> Option<String> {
-    let used = window.used_percent?;
-    let remaining = remaining_percent(used);
-    let bar = format_progress_bar(remaining);
-    let reset = format_reset(window.resets_at);
-    let icon = match label {
-        "5h" => "🕔",
-        "7d" => "📅",
-        _ => "•",
+fn format_window_inline(window: &RateLimitWindow) -> Option<String> {
+    let label = match window.window_minutes {
+        Some(minutes) if minutes > 0 && minutes % 1440 == 0 => format!("{} дн.", minutes / 1440),
+        Some(minutes) if minutes > 0 && minutes % 60 == 0 => format!("{} ч", minutes / 60),
+        Some(minutes) if minutes > 0 => format!("{minutes} мин"),
+        _ => "окно неизвестно".to_string(),
+    };
+    let usage = match window
+        .used_percent
+        .filter(|used| used.is_finite() && (0.0..=100.0).contains(used))
+    {
+        Some(used) => {
+            let remaining = remaining_percent(used);
+            format!(
+                "{} осталось {remaining:.0}%",
+                format_progress_bar(remaining)
+            )
+        }
+        None => "остаток неизвестен".to_string(),
     };
     Some(format!(
-        "{icon} {label:<2} {bar} {:>3.0}% · {reset}",
-        remaining
+        "📊 {label}: {usage} · сброс {}",
+        format_reset(window.resets_at)
     ))
 }
 
 fn format_reset(timestamp: Option<i64>) -> String {
-    let Some(timestamp) = timestamp else {
-        return "unknown".to_string();
-    };
-    Local
-        .timestamp_opt(timestamp, 0)
-        .single()
-        .map(|value| value.format("%d.%m %H:%M").to_string())
-        .unwrap_or_else(|| timestamp.to_string())
+    timestamp
+        .filter(|value| *value > 0)
+        .and_then(|value| Local.timestamp_opt(value, 0).single())
+        .map(|value| value.format("%d.%m.%Y %H:%M %:z").to_string())
+        .unwrap_or_else(|| "неизвестен".to_string())
 }
 
 fn remaining_percent(used_percent: f64) -> f64 {
@@ -186,7 +193,8 @@ fn parse_snapshots_from_file(path: &Path) -> Result<Vec<(Option<String>, LimitsS
         if payload.kind.as_deref() != Some("token_count") {
             continue;
         }
-        if let Some(snapshot) = payload.rate_limits {
+        if let Some(mut snapshot) = payload.rate_limits {
+            snapshot.observed_at = envelope.timestamp.clone();
             snapshots.push((envelope.timestamp, snapshot));
         }
     }
@@ -276,6 +284,7 @@ mod tests {
     #[test]
     fn formats_limits_inline() {
         let snapshot = LimitsSnapshot {
+            observed_at: None,
             limit_id: Some("codex".to_string()),
             limit_name: None,
             primary: Some(RateLimitWindow {
@@ -295,17 +304,21 @@ mod tests {
         let formatted = format_limits_inline(&snapshot).unwrap();
         let lines = formatted.lines().collect::<Vec<_>>();
         assert_eq!(lines.len(), 1);
-        assert!(lines[0].starts_with("📅 7d ████░░░░  45%"));
+        assert!(lines[0].starts_with("📊 7 дн.: ████░░░░ осталось 45%"));
 
         let summary = format_limits_summary(&snapshot);
         let lines = summary.lines().collect::<Vec<_>>();
         assert_eq!(lines.len(), 2);
-        assert!(lines[0].starts_with("🕔 5h ███████░  88%"));
-        assert!(lines[1].starts_with("📅 7d ████░░░░  45%"));
+        assert!(lines[0].starts_with("📊 5 ч: ███████░ осталось 88%"));
+        assert!(lines[1].starts_with("📊 7 дн.: ████░░░░ осталось 45%"));
 
         let mut missing_weekly = snapshot.clone();
         missing_weekly.secondary = None;
-        assert!(format_limits_inline(&missing_weekly).is_none());
+        assert!(
+            format_limits_inline(&missing_weekly)
+                .unwrap()
+                .contains("5 ч")
+        );
 
         let mut missing_weekly_usage = snapshot;
         missing_weekly_usage
@@ -313,12 +326,72 @@ mod tests {
             .as_mut()
             .unwrap()
             .used_percent = None;
-        assert!(format_limits_inline(&missing_weekly_usage).is_none());
+        assert!(
+            format_limits_inline(&missing_weekly_usage)
+                .unwrap()
+                .contains("остаток неизвестен")
+        );
+    }
+
+    #[test]
+    fn primary_weekly_only_and_missing_metadata_are_honest() {
+        let weekly: LimitsSnapshot = serde_json::from_value(serde_json::json!({
+            "primary":{"usedPercent":23,"windowDurationMins":10080,"resetsAt":1773410067}
+        }))
+        .unwrap();
+        let summary = format_limits_summary(&weekly);
+        assert_eq!(summary.lines().count(), 1);
+        assert!(summary.contains("7 дн.") && summary.contains("осталось 77%"));
+        assert!(!summary.contains("5 ч"));
+        assert!(format_limits_inline(&weekly).unwrap().contains("7 дн."));
+        let unknown: LimitsSnapshot =
+            serde_json::from_value(serde_json::json!({"primary":{}})).unwrap();
+        let summary = format_limits_summary(&unknown);
+        assert!(
+            summary.contains("окно неизвестно")
+                && summary.contains("остаток неизвестен")
+                && summary.contains("сброс неизвестен")
+        );
+        let empty: LimitsSnapshot = serde_json::from_str("{}").unwrap();
+        assert_eq!(
+            format_limits_summary(&empty),
+            "Данные об окнах лимитов недоступны."
+        );
+        assert!(format_local_limits(&empty).contains("Дата снимка: неизвестна"));
+        for (minutes, label) in [
+            (45, "45 мин"),
+            (120, "2 ч"),
+            (1440, "1 дн."),
+            (0, "окно неизвестно"),
+        ] {
+            let window = RateLimitWindow {
+                used_percent: Some(0.0),
+                window_minutes: Some(minutes),
+                resets_at: None,
+            };
+            assert!(format_window_inline(&window).unwrap().contains(label));
+        }
+    }
+
+    #[test]
+    fn local_snapshot_exposes_its_observation_time_without_raw_account_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("snapshot.jsonl");
+        fs::write(&file, r#"{"timestamp":"2026-12-18T18:00:00Z","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":12,"window_minutes":10080}}}}"#).unwrap();
+        let snapshot = parse_snapshots_from_file(&file).unwrap().remove(0).1;
+        let text = format_local_limits(&snapshot);
+        assert!(
+            text.contains("локальная история Codex")
+                && text.contains("2026-12-18T18:00:00Z")
+                && text.contains("могут устареть")
+        );
+        assert!(text.contains("осталось 88%"));
     }
 
     #[test]
     fn selects_highest_used_within_same_reset_window() {
         let low = LimitsSnapshot {
+            observed_at: None,
             limit_id: Some("codex".to_string()),
             limit_name: None,
             primary: Some(RateLimitWindow {
@@ -335,6 +408,7 @@ mod tests {
             plan_type: Some("team".to_string()),
         };
         let high = LimitsSnapshot {
+            observed_at: None,
             limit_id: Some("codex".to_string()),
             limit_name: None,
             primary: Some(RateLimitWindow {
@@ -374,7 +448,7 @@ mod tests {
         let formatted = format_limits_inline(&selected).unwrap();
         let lines = formatted.lines().collect::<Vec<_>>();
         assert_eq!(lines.len(), 1);
-        assert!(lines[0].starts_with("📅 7d █░░░░░░░  16%"));
+        assert!(lines[0].starts_with("📊 7 дн.: █░░░░░░░ осталось 16%"));
     }
 
     #[test]
@@ -415,7 +489,7 @@ mod tests {
             Some(26.0)
         );
         let formatted = format_limits_summary(&snapshot);
-        assert!(formatted.contains("🕔 5h"));
-        assert!(formatted.contains("📅 7d"));
+        assert!(formatted.contains("📊 5 ч"));
+        assert!(formatted.contains("📊 7 дн."));
     }
 }
