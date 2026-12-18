@@ -341,7 +341,7 @@ pub(super) async fn process_turn(
                 )
                 .await;
                 if result.is_ok() {
-                    notify_turn_completion(&shared, session.key).await;
+                    notify_turn_completion(&shared, session.key, summary.terminal_completed).await;
                 }
                 result
             }
@@ -623,10 +623,16 @@ pub(super) fn rate_limit_retry_keyboard(turn_id: i64) -> InlineKeyboardMarkup {
     }
 }
 
-async fn notify_turn_completion(shared: &Arc<AppShared>, session_key: SessionKey) {
-    let Some(text) =
-        turn_completion_notification_text(&shared.config.telegram.completion_notify_usernames)
-    else {
+async fn notify_turn_completion(
+    shared: &Arc<AppShared>,
+    session_key: SessionKey,
+    confirmed_completed: bool,
+) {
+    let Some(text) = turn_completion_notification_text(
+        &shared.config.telegram.completion_notify_usernames,
+        shared.config.telegram.trusted_broker && shared.config.telegram.activity_send_v1,
+        confirmed_completed,
+    ) else {
         return;
     };
     let result = shared
@@ -642,7 +648,14 @@ async fn notify_turn_completion(shared: &Arc<AppShared>, session_key: SessionKey
     }
 }
 
-pub(super) fn turn_completion_notification_text(usernames: &[String]) -> Option<String> {
+pub(super) fn turn_completion_notification_text(
+    usernames: &[String],
+    broker_ui: bool,
+    confirmed_completed: bool,
+) -> Option<String> {
+    if broker_ui {
+        return confirmed_completed.then(|| "✅ Работа завершена".to_string());
+    }
     if usernames.is_empty() {
         return None;
     }

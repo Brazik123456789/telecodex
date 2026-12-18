@@ -517,14 +517,28 @@ fn detects_stale_codex_thread_errors() {
 
 #[test]
 fn formats_turn_completion_notification() {
-    assert_eq!(turn_completion_notification_text(&[]), None);
     assert_eq!(
-        turn_completion_notification_text(&["@sama".to_string()]).as_deref(),
+        turn_completion_notification_text(&[], true, true).as_deref(),
+        Some("✅ Работа завершена")
+    );
+    assert_eq!(turn_completion_notification_text(&[], true, false), None);
+    assert_eq!(
+        turn_completion_notification_text(&["@sama".into()], true, false),
+        None
+    );
+
+    assert_eq!(turn_completion_notification_text(&[], false, false), None);
+    assert_eq!(
+        turn_completion_notification_text(&["@sama".to_string()], false, false).as_deref(),
         Some("Готово, @sama fyi ✅")
     );
     assert_eq!(
-        turn_completion_notification_text(&["@sama".to_string(), "@reviewer".to_string()])
-            .as_deref(),
+        turn_completion_notification_text(
+            &["@sama".to_string(), "@reviewer".to_string()],
+            false,
+            false
+        )
+        .as_deref(),
         Some("Готово, @sama @reviewer fyi ✅")
     );
 }
@@ -1784,6 +1798,7 @@ async fn upload_failure_marks_turn_failed_and_cleanup_still_runs() {
         transcript: None,
     };
     let summary = crate::codex::RunSummary {
+        terminal_completed: false,
         codex_thread_id: Some("thread-123".to_string()),
         assistant_text: "answer".to_string(),
         stderr_text: String::new(),
