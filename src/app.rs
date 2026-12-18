@@ -414,7 +414,67 @@ impl App {
         }
     }
 
+    async fn published_ui(&self, key: SessionKey) {
+        let active = self
+            .workers
+            .lock()
+            .await
+            .get(&key)
+            .and_then(|worker| worker.steer.lock().unwrap().clone());
+        if let Some(active) = active {
+            if let Some(activity) = active.activity {
+                activity.published_ui();
+            }
+        }
+    }
+
     async fn process_update(&self, update: crate::telegram::Update) -> Result<()> {
+        if let Some(hint) = &update.brazikai_ui_publication {
+            // No Message is fabricated. A stale/foreign hint cannot publish, dispatch or rearm.
+            if !self.shared.config.telegram.trusted_broker
+                || hint.version != 1
+                || hint.message_id <= 0
+                || hint.local_turn <= 0
+                || hint.thread_id < 0
+                || update.message.is_some()
+                || update.callback_query.is_some()
+                || update.brazikai_batch.is_some()
+                || update.brazikai_question_reply.is_some()
+                || update.brazikai_conversation_control.is_some()
+                || !self.shared.config.startup_admin_ids.contains(&hint.owner)
+            {
+                return Ok(());
+            }
+            if !self
+                .shared
+                .store
+                .get_user(hint.owner)?
+                .is_some_and(|user| user.allowed && user.role == UserRole::Admin)
+            {
+                return Ok(());
+            }
+            let key = SessionKey::new(hint.chat_id, Some(hint.thread_id));
+            if !self
+                .shared
+                .store
+                .ui_publication_turn(key, hint.local_turn, hint.owner)?
+            {
+                return Ok(());
+            }
+            let active = self
+                .workers
+                .lock()
+                .await
+                .get(&key)
+                .and_then(|worker| worker.steer.lock().unwrap().clone());
+            if let Some(active) = active.filter(|active| active.turn_id == hint.local_turn) {
+                if let Some(activity) = active.activity {
+                    activity.published_ui();
+                }
+            }
+            return Ok(());
+        }
+
         // A typed control can never fall through into questions, commands or prompts.
         if update.brazikai_conversation_control.is_some() {
             return self.process_conversation_control(&update).await;
@@ -1004,8 +1064,7 @@ impl App {
                             .await?;
                         } else {
                             let body = format_environment_dashboard(&environments);
-                            send_markdown_message(
-                                &self.shared.telegram,
+                            self.send_command_markdown(
                                 message.chat.id,
                                 message.message_thread_id,
                                 &body,
@@ -1048,8 +1107,7 @@ impl App {
                         } else {
                             let body =
                                 format_sessions_overview(&sessions, session_key, &message.chat);
-                            send_markdown_message(
-                                &self.shared.telegram,
+                            self.send_command_markdown(
                                 message.chat.id,
                                 message.message_thread_id,
                                 &body,
@@ -1062,8 +1120,7 @@ impl App {
                         let sessions =
                             list_threads_for_cwd(&default_codex_home(), &session.cwd, 50)?;
                         let body = format_codex_sessions_overview(&sessions);
-                        send_markdown_message(
-                            &self.shared.telegram,
+                        self.send_command_markdown(
                             message.chat.id,
                             message.message_thread_id,
                             &body,
@@ -2066,9 +2123,9 @@ impl App {
             self.edit_markdown_message(chat_id, message_id, &body, keyboard)
                 .await
         } else {
-            let message =
-                send_markdown_message(&self.shared.telegram, chat_id, thread_id, &body, keyboard)
-                    .await?;
+            let message = self
+                .send_command_markdown(chat_id, thread_id, &body, keyboard)
+                .await?;
             self.cache_history_page(codex_thread_id, message.message_id, history_page)
                 .await;
             Ok(())

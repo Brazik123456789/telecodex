@@ -79,6 +79,21 @@ impl ActivityHandle {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.anchor_signal.wake.notify_one();
     }
+    // A confirmed UI publication only moves an existing live marker. It grants no continuation.
+    pub(super) fn published_ui(&self) {
+        let status = self.anchor_signal.status.lock().unwrap();
+        if status.terminal
+            || status.fenced
+            || status.suspended
+            || self.anchor_signal.lifetime.is_cancelled()
+        {
+            return;
+        }
+        self.anchor_signal
+            .urgent
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.anchor_signal.wake.notify_one();
+    }
     pub(super) fn begin_final(&self) {
         self.anchor_signal.status.lock().unwrap().final_streaming = true;
     }
@@ -1030,7 +1045,7 @@ mod tests {
             state: Arc::new(Mutex::new(a)),
         };
         for _ in 0..49 {
-            handle.accepted_update();
+            handle.published_ui();
         }
         {
             let mut a = handle.state.lock().await;
@@ -1071,6 +1086,8 @@ mod tests {
             state: Arc::new(Mutex::new(a)),
         };
         handle.suspend_for_final().await;
+        handle.published_ui();
+        assert!(!handle.anchor_signal.status.lock().unwrap().continuation); // UI publication cannot rearm.
         handle.accepted_update(); // ACK during final streaming is deferred.
         handle.state.lock().await.tick().await;
         assert!(handle.state.lock().await.message.is_none());
