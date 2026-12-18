@@ -3,6 +3,9 @@ use super::*;
 use crate::config::{ActivityHost, ActivityProvider};
 use crate::telegram::{ActivityCleanupLease, ActivityOutboundError};
 
+// Fixed trusted HTML for the qualified bot, never derived from user input.
+const RUNNING_HTML: &str = r#"<tg-emoji emoji-id="5240044552785515211">💬</tg-emoji>"#;
+
 const TICK: Duration = Duration::from_secs(4);
 const REANCHOR: Duration = Duration::from_secs(18);
 const IO_DEADLINE: Duration = crate::telegram::ACTIVITY_HTTP_DEADLINE;
@@ -375,7 +378,7 @@ impl Activity {
 
 fn text(config: &crate::config::TelegramConfig, phase: Phase, _frame: usize) -> String {
     if phase == Phase::Running {
-        return "💬".to_string();
+        return RUNNING_HTML.to_string();
     }
     let provider = match config.activity_provider {
         ActivityProvider::Codex => "Codex",
@@ -389,7 +392,7 @@ fn text(config: &crate::config::TelegramConfig, phase: Phase, _frame: usize) -> 
     let status = match phase {
         Phase::Preparing => "подготовка материалов".to_string(),
         Phase::Voice => "обработка аудио".to_string(),
-        Phase::Running => unreachable!("running has a provider-independent glyph"),
+        Phase::Running => unreachable!("running has provider-independent trusted HTML"),
         Phase::Waiting => "жду вашего ответа / разрешения".to_string(),
         Phase::Paused => "выполнение приостановлено".to_string(),
         Phase::Unknown => "состояние выполнения неизвестно · /status".to_string(),
@@ -447,7 +450,10 @@ mod tests {
                 config.activity_provider = provider;
                 config.activity_host = host;
                 for frame in [0, 1, 2, 3, usize::MAX] {
-                    assert_eq!(text(&config, Phase::Running, frame), "💬");
+                    assert_eq!(
+                        text(&config, Phase::Running, frame),
+                        r#"<tg-emoji emoji-id="5240044552785515211">💬</tg-emoji>"#
+                    );
                 }
                 let other: Vec<_> = [
                     Phase::Preparing,
@@ -461,7 +467,7 @@ mod tests {
                 .map(|phase| {
                     let label = text(&config, phase, 0);
                     assert_eq!(label, text(&config, phase, 2));
-                    assert_ne!(label, "💬");
+                    assert_ne!(label, RUNNING_HTML);
                     assert!(!label.contains("работаю"));
                     label
                 })
@@ -478,6 +484,15 @@ mod tests {
             200,
             serde_json::json!({"ok":true,"result":{"message_id":id,"chat":{"id":1,"type":"private"},"message_thread_id":2}}),
         )
+    }
+    fn delivered_custom_emoji(id: i64) -> (u16, serde_json::Value) {
+        let (status, mut response) = delivered(id);
+        response["result"]["text"] = serde_json::json!("💬");
+        response["result"]["entities"] = serde_json::json!([{
+            "type": "custom_emoji", "offset": 0, "length": 2,
+            "custom_emoji_id": "5240044552785515211"
+        }]);
+        (status, response)
     }
     fn deleted() -> (u16, serde_json::Value) {
         (200, serde_json::json!({"ok":true,"result":true}))
@@ -627,7 +642,12 @@ mod tests {
     #[tokio::test]
     async fn qualified_activity_send_hash_receipt_and_private_fields_do_not_escape_to_final() {
         let (mut a, _dir, server) = fixture_protocol(
-            vec![delivered(11), delivered(11), deleted(), delivered(12)],
+            vec![
+                delivered_custom_emoji(11),
+                delivered(11),
+                deleted(),
+                delivered(12),
+            ],
             true,
         )
         .await;
@@ -645,7 +665,8 @@ mod tests {
         let requests = server.join().unwrap();
         assert_eq!(requests.len(), 6); // Capability, send, waiting edit, cleanup, final.
         let body = &requests[2].1;
-        assert_eq!(body["text"], "💬");
+        assert_eq!(body["text"], RUNNING_HTML);
+        assert_eq!(body["parse_mode"], "HTML");
         let proof = &body["brazikai_activity"];
         assert_eq!(proof["schema"], 1);
         assert_eq!(proof["turn_id"], a.turn_id);
@@ -769,7 +790,8 @@ mod tests {
 
     #[tokio::test]
     async fn silent_running_ticks_waiting_is_static_and_cleanup_is_durable() {
-        let (mut a, _dir, server) = fixture(vec![delivered(11), delivered(11), deleted()]).await;
+        let (mut a, _dir, server) =
+            fixture(vec![delivered_custom_emoji(11), delivered(11), deleted()]).await;
         a.tick().await;
         assert_eq!(
             a.shared.store.activity_messages().unwrap(),
@@ -799,7 +821,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["getMe", "sendMessage", "editMessageText", "deleteMessage"]
         );
-        assert_eq!(calls[1].1["text"], "💬");
+        assert_eq!(calls[1].1["text"], RUNNING_HTML);
+        assert_eq!(calls[1].1["parse_mode"], "HTML");
         assert!(calls[2].1["text"].as_str().unwrap().contains("жду"));
     }
 
@@ -835,7 +858,8 @@ mod tests {
         assert_eq!(calls.len(), 5);
         assert!(calls[2].0.contains("/deleteMessage "));
         assert_eq!(calls[3].1["message_thread_id"], 2);
-        assert_eq!(calls[3].1["text"], "💬");
+        assert_eq!(calls[3].1["text"], RUNNING_HTML);
+        assert_eq!(calls[3].1["parse_mode"], "HTML");
     }
 
     #[tokio::test]

@@ -163,11 +163,18 @@ Runner/Store/turn callbacks; отдельный observer, proxy или Telegram 
 
 Сразу появляется отдельное временное сообщение `🖥 Codex · этот хост · подготовка
 материалов`; реальная транскрипция имеет отдельный статичный статус. После подтверждённого ACK запуска
-native turn Running показывает ровно стандартный Unicode `💬` для всех providers/hosts
-(fork Issue25 / BrazikAI108 заменяет прежние движущиеся точки). Неизменные ticks
-не отправляют edits; bounded reanchor после commentary и cleanup сохраняются.
-Клиентская анимация или custom emoji не гарантируются.
-Новые media/Premium/custom emoji зависимости не нужны. `sendMessageDraft` не выбран:
+native turn Running показывает только fixed trusted HTML
+`<tg-emoji emoji-id="5240044552785515211">💬</tg-emoji>` с `parse_mode=HTML`
+(fork Issue27 / BrazikAI110 исправляет ошибочный Unicode-only выбор Issue25/108).
+Это исходный синий animated custom emoji: root подтвердил `is_animated=true` и
+точную custom_emoji entity в direct Bot API smoke квалифицированного личного бота.
+Ответ Telegram содержит plain `💬` и entity, а не исходный HTML; receipt не требует
+равенства этих строк. Неизменные ticks не отправляют edits; bounded reanchor после
+commentary и cleanup сохраняются. Unicode внутри тега — fallback отображения,
+не обход Bot API прав: нужен Fragment-qualified bot либо разрешённые direct
+private/group/supergroup сообщения бота с Premium у owner. Никаких покупок;
+UNKNOWN send не повторяется ради fallback. Реальная визуальная приёмка отдельно.
+`sendMessageDraft` не выбран:
 его Thinking UI ограничен private chat, не даёт общего для групп durable ID и
 подтверждённого немедленного удаления. Answer draft и activity не конкурируют.
 
@@ -231,7 +238,7 @@ cleanup/final/receipt-scope tests сохраняются. Это не live Teleg
 Phase рендерится повторно **после** local permit, непосредственно перед intent/HTTP,
 как для initial send, так и для edit. Pre-wait preview используется только для
 пропуска неизменного статуса; `last_text` хранит реально отправленный текст.
-Поэтому queued Running не публикуется позднее как `💬`, если к permit
+Поэтому queued Running не публикуется позднее как running custom emoji, если к permit
 runtime уже перешёл в Waiting/Paused/UNKNOWN. Очередной stop всё так же отменяет
 положительно pre-HTTP вызов, без retry после неопределённой отправки.
 
