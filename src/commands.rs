@@ -344,7 +344,7 @@ pub fn default_bot_commands() -> Vec<BotCommand> {
         bot_command("sandbox", "Set sandbox mode"),
         bot_command("search", "Set web search mode"),
         bot_command("add_dir", "Add writable directory"),
-        bot_command("limits", "Show latest Codex rate limits snapshot"),
+        bot_command("limits", "Остаток лимитов Codex и время сброса"),
         bot_command("lane_check", "Show lane check for this topic"),
         bot_command("review", "Run codex review"),
         bot_command("environments", "Show importable Codex environments"),
