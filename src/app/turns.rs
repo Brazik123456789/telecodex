@@ -786,7 +786,7 @@ impl LiveTurnSink {
             CodexEvent::QualifiedWork => {
                 self.activity_phase(super::activity::Phase::Running).await;
                 if let Some(activity) = &self.activity {
-                    activity.accepted_update();
+                    activity.qualified_work();
                 }
                 return Ok(());
             }
