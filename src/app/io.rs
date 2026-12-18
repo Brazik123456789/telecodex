@@ -146,6 +146,26 @@ impl App {
         })
     }
 
+    pub(super) async fn send_command_markdown(
+        &self,
+        chat_id: i64,
+        thread_id: Option<i64>,
+        markdown: &str,
+        reply_markup: Option<InlineKeyboardMarkup>,
+    ) -> Result<Message> {
+        let message = presentation::send_markdown_message(
+            &self.shared.telegram,
+            chat_id,
+            thread_id,
+            markdown,
+            reply_markup,
+        )
+        .await?;
+        self.published_ui(SessionKey::new(message.chat.id, message.message_thread_id))
+            .await;
+        Ok(message)
+    }
+
     pub(super) async fn send_status(
         &self,
         chat_id: i64,
@@ -186,7 +206,14 @@ impl App {
             .send_message(SendMessage::html(chat_id, thread_id, html.to_string()))
             .await
         {
-            Ok(_) => Ok(()),
+            Ok(message) => {
+                if message.chat.id == chat_id
+                    && message.message_thread_id.unwrap_or(0) == thread_id.unwrap_or(0)
+                {
+                    self.published_ui(SessionKey::new(chat_id, thread_id)).await;
+                }
+                Ok(())
+            }
             Err(error) => {
                 if should_drop_telegram_rate_limited_send(&error) {
                     tracing::warn!("dropping html status send due to Telegram rate limit");
@@ -206,7 +233,14 @@ impl App {
                     .send_message(SendMessage::html(chat_id, thread_id, fallback))
                     .await
                 {
-                    Ok(_) => Ok(()),
+                    Ok(message) => {
+                        if message.chat.id == chat_id
+                            && message.message_thread_id.unwrap_or(0) == thread_id.unwrap_or(0)
+                        {
+                            self.published_ui(SessionKey::new(chat_id, thread_id)).await;
+                        }
+                        Ok(())
+                    }
                     Err(fallback_error)
                         if should_drop_telegram_rate_limited_send(&fallback_error) =>
                     {
@@ -232,7 +266,14 @@ impl App {
         let mut request = SendMessage::html(chat_id, thread_id, html);
         request.reply_markup = keyboard.clone();
         match self.shared.telegram.send_message(request).await {
-            Ok(_) => Ok(()),
+            Ok(message) => {
+                if message.chat.id == chat_id
+                    && message.message_thread_id.unwrap_or(0) == thread_id.unwrap_or(0)
+                {
+                    self.published_ui(SessionKey::new(chat_id, thread_id)).await;
+                }
+                Ok(())
+            }
             Err(error) => {
                 if should_drop_telegram_rate_limited_send(&error) {
                     tracing::warn!("dropping command help due to Telegram rate limit");
@@ -254,7 +295,13 @@ impl App {
                 let mut fallback_request = SendMessage::html(chat_id, thread_id, fallback);
                 fallback_request.reply_markup = keyboard;
                 match self.shared.telegram.send_message(fallback_request).await {
-                    Ok(_) => {}
+                    Ok(message) => {
+                        if message.chat.id == chat_id
+                            && message.message_thread_id.unwrap_or(0) == thread_id.unwrap_or(0)
+                        {
+                            self.published_ui(SessionKey::new(chat_id, thread_id)).await;
+                        }
+                    }
                     Err(fallback_error)
                         if should_drop_telegram_rate_limited_send(&fallback_error) =>
                     {

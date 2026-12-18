@@ -1195,6 +1195,16 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn ui_publication_turn(
+        &self,
+        key: SessionKey,
+        turn: i64,
+        owner: i64,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM turns t JOIN sessions s ON s.id=t.session_id WHERE t.id=?1 AND t.status='running' AND t.instance_id=?2 AND t.from_user_id=?3 AND s.creator_user_id=?3 AND s.chat_id=?4 AND s.thread_id=?5 AND s.busy=1)", params![turn,self.instance_id,owner,key.chat_id,key.thread_id], |r|r.get(0))?)
+    }
+
     #[cfg(test)]
     pub(crate) fn turn_status(&self, turn_id: i64) -> Result<Option<String>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
@@ -1350,6 +1360,43 @@ mod tests {
             }
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn ui_publication_requires_exact_owned_running_instance_and_scope() {
+        let tmp = NamedTempFile::new().unwrap();
+        let key = SessionKey::new(100, Some(7));
+        let store = Store::open(tmp.path(), &[100], &defaults()).unwrap();
+        let session = store.ensure_session(key, 100, &defaults()).unwrap();
+        let request = TurnRequest {
+            session_key: key,
+            from_user_id: 100,
+            prompt: "fixture".into(),
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        };
+        let turn = store.record_turn_started(session.id, &request).unwrap();
+        store.set_session_busy(key, true).unwrap();
+        assert!(store.ui_publication_turn(key, turn, 100).unwrap());
+        for (scope, id, owner) in [
+            (key, turn + 1, 100),
+            (key, turn, 101),
+            (SessionKey::new(100, Some(8)), turn, 100),
+        ] {
+            assert!(!store.ui_publication_turn(scope, id, owner).unwrap());
+        }
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE turns SET instance_id='stale' WHERE id=?1",
+                params![turn],
+            )
+            .unwrap();
+        assert!(!store.ui_publication_turn(key, turn, 100).unwrap());
     }
 
     #[test]

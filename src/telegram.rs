@@ -1166,6 +1166,8 @@ struct ResponseParameters {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Update {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brazikai_ui_publication: Option<UiPublication>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brazikai_conversation_control: Option<crate::conversation_control::Request>,
     #[serde(default)]
     pub brazikai_question_reply: Option<QuestionReply>,
@@ -1173,6 +1175,18 @@ pub struct Update {
     pub brazikai_batch: Option<BrazikaiBatch>,
     pub message: Option<Message>,
     pub callback_query: Option<CallbackQuery>,
+}
+
+/// Root-only cosmetic hint, never a user message or dispatch authority.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiPublication {
+    pub version: u8,
+    pub owner: i64,
+    pub chat_id: i64,
+    pub thread_id: i64,
+    pub local_turn: i64,
+    pub message_id: i64,
 }
 
 /// A broker release is one immutable virtual update, never one update per album item.

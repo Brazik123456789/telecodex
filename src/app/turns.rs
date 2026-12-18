@@ -766,7 +766,7 @@ impl LiveTurnSink {
             }
             CodexEvent::CommentaryPublished => {
                 if let Some(activity) = &self.activity {
-                    activity.accepted_update();
+                    activity.published_ui();
                 }
                 return Ok(());
             }
