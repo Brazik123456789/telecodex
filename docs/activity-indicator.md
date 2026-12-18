@@ -161,16 +161,21 @@ grace, card relocation and completion cleanup still apply.
 Runner/Store/turn callbacks; отдельный observer, proxy или Telegram poller не нужен.
 Не запускайте старый optional observer одновременно с этим режимом.
 
-Сразу появляется отдельное временное сообщение `🖥 Codex · этот хост · подготовка
-материалов`; реальная транскрипция имеет отдельный статичный статус. После подтверждённого ACK запуска
-native turn Running показывает только fixed trusted HTML
+С начала подготовки (Preparing) отдельное временное сообщение показывает тот же
+fixed trusted HTML, что и Running после подтверждённого ACK native turn
+(fork Issue31 / BrazikAI114). Внутренние фазы различаются: индикатор означает
+обработку, а не подтверждение получения моделью. Реальная транскрипция имеет
+отдельный статичный статус. Preparing и Running показывают только
 `<tg-emoji emoji-id="5240044552785515211">💬</tg-emoji>` с `parse_mode=HTML`
 (fork Issue27 / BrazikAI110 исправляет ошибочный Unicode-only выбор Issue25/108).
 Это исходный синий animated custom emoji: root подтвердил `is_animated=true` и
 точную custom_emoji entity в direct Bot API smoke квалифицированного личного бота.
 Ответ Telegram содержит plain `💬` и entity, а не исходный HTML; receipt не требует
-равенства этих строк. Неизменные ticks не отправляют edits; bounded reanchor после
-commentary и cleanup сохраняются. Unicode внутри тега — fallback отображения,
+равенства этих строк. Неизменные ticks и переход Preparing → Running не отправляют edits; bounded
+reanchor после commentary и cleanup сохраняются. Первый tick запускается сразу
+в существующей фоновой задаче: ожидание косметического HTTP не задерживает
+подготовку/запуск provider. Stop отменяет только ожидание до HTTP; после dispatch
+сохраняются receipt/UNKNOWN и cleanup перед final, без повторного send. Unicode внутри тега — fallback отображения,
 не обход Bot API прав: нужен Fragment-qualified bot либо разрешённые direct
 private/group/supergroup сообщения бота с Premium у owner. Никаких покупок;
 UNKNOWN send не повторяется ради fallback. Реальная визуальная приёмка отдельно.

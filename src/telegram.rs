@@ -1844,13 +1844,23 @@ pub(crate) mod tests {
         String,
         std::thread::JoinHandle<Vec<(String, serde_json::Value)>>,
     ) {
+        serve_api_before_reply(replies, |_| {})
+    }
+
+    pub(crate) fn serve_api_before_reply(
+        replies: Vec<(u16, serde_json::Value)>,
+        mut before_reply: impl FnMut(usize) + Send + 'static,
+    ) -> (
+        String,
+        std::thread::JoinHandle<Vec<(String, serde_json::Value)>>,
+    ) {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         listener.set_nonblocking(true).unwrap();
         let worker = std::thread::spawn(move || {
             let mut requests = Vec::new();
-            for (status, value) in replies {
+            for (index, (status, value)) in replies.into_iter().enumerate() {
                 let deadline = Instant::now() + Duration::from_secs(5);
                 let mut stream = loop {
                     match listener.accept() {
@@ -1898,6 +1908,7 @@ pub(crate) mod tests {
                         serde_json::from_slice(&body).unwrap()
                     },
                 ));
+                before_reply(index);
                 let body = value.to_string();
                 write!(stream, "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
             }

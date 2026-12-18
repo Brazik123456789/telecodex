@@ -1985,6 +1985,16 @@ Hi. What should we do next?"
             CancellationToken::new(),
         )
         .await;
+        // This scenario specifically exercises cleanup of an acknowledged anchor.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sink.shared.store.activity_messages().unwrap()
+                != vec![(71, sink.session_key.chat_id, Some(11))]
+            {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
         sink.activity = Some(activity);
         sink.handle_event(CodexEvent::ThreadStarted("fixture-thread".to_string()))
             .await
