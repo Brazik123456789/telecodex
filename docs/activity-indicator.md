@@ -297,3 +297,14 @@ single-flight обновление через `spawn_blocking`, не ожида�
 показывать снимок лимитов; Fast warning сохраняется независимо от кэша. Явная
 команда `/limits` сохраняет lookup при отсутствии свежего снимка. Это только
 информационный UI, не обход авторизации, quota или provider ACK.
+
+
+### Принятое уточнение: ранний перенос (#35 / BrazikAI118)
+
+Только успешный provider ACK активного steer и durable `accept_update_steer`
+будят ActivityHandle того же local turn. Trusted urgent signal coalesced, перенос
+разрешён после минимального возраста anchor 4s и ближайшего tick/wakeup, с прежним
+HTTP rate/backoff. Generic ingress dirty до auth не даёт urgent proof; normal
+commentary reanchor сохраняет 18s. После uncertain Delete replacement не создаётся;
+stop/final cancellation, own topic/SendV1 и waiting/paused/unknown фазы сохранены.
+49 signals до обработки объединяются в один перенос, не 49 новых markers.

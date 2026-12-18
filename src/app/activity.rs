@@ -21,6 +21,12 @@ pub(super) enum Phase {
     Stopped,
 }
 
+#[derive(Default)]
+struct AnchorSignal {
+    urgent: std::sync::atomic::AtomicBool,
+    wake: tokio::sync::Notify,
+}
+
 pub(super) struct Activity {
     shared: Arc<AppShared>,
     key: SessionKey,
@@ -29,6 +35,7 @@ pub(super) struct Activity {
     phase: Arc<StdMutex<Phase>>,
     cancel: CancellationToken,
     cleanup_started: bool,
+    anchor_signal: Arc<AnchorSignal>,
     frame: usize,
     last_text: String,
     anchor_at: Instant,
@@ -38,6 +45,7 @@ pub(super) struct Activity {
 
 #[derive(Clone)]
 pub(super) struct ActivityHandle {
+    anchor_signal: Arc<AnchorSignal>,
     telegram: TelegramClient,
     chat_id: i64,
     state: Arc<Mutex<Activity>>,
@@ -45,6 +53,16 @@ pub(super) struct ActivityHandle {
     cancel: CancellationToken,
 }
 impl ActivityHandle {
+    // Only the exact active turn's accepted owner update calls this, after ACK.
+    pub(super) fn accepted_update(&self) {
+        if self.cancel.is_cancelled() {
+            return;
+        }
+        self.anchor_signal
+            .urgent
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.anchor_signal.wake.notify_one();
+    }
     pub(super) fn phase(&self, phase: Phase) {
         set_phase(&self.phase, phase);
     }
@@ -84,6 +102,7 @@ impl Activity {
         let telegram = shared.telegram.clone();
         let cancel = turn_cancel.child_token();
         let phase = Arc::new(StdMutex::new(Phase::Preparing));
+        let anchor_signal = Arc::new(AnchorSignal::default());
         let activity = Arc::new(Mutex::new(Self {
             shared,
             key,
@@ -92,6 +111,7 @@ impl Activity {
             phase: phase.clone(),
             cancel: cancel.clone(),
             cleanup_started: false,
+            anchor_signal: anchor_signal.clone(),
             frame: 0,
             last_text: String::new(),
             anchor_at: Instant::now(),
@@ -100,22 +120,26 @@ impl Activity {
         }));
         let task_cancel = cancel.clone();
         let state = activity.clone();
+        let wake = anchor_signal.clone();
         tokio::spawn(async move {
             // Cosmetic HTTP must not delay native/provider preparation or start.
             state.lock().await.tick().await;
             loop {
                 tokio::select! {
                     _ = task_cancel.cancelled() => break,
-                    _ = sleep(TICK) => {
-                        let mut activity = state.lock().await;
-                        if activity.current_phase() == Phase::Stopped { break; }
-                        activity.tick().await;
-                    }
+                    _ = sleep(TICK) => {},
+                    _ = wake.wake.notified() => {},
                 }
+                let mut activity = state.lock().await;
+                if activity.current_phase() == Phase::Stopped {
+                    break;
+                }
+                activity.tick().await;
             }
         });
         (
             ActivityHandle {
+                anchor_signal,
                 telegram,
                 chat_id: key.chat_id,
                 state: activity,
@@ -195,13 +219,22 @@ impl Activity {
             return;
         }
         if self.message.is_some()
-            && self.anchor_at.elapsed() >= REANCHOR
-            && self
-                .shared
-                .store
-                .activity_needs_anchor(self.turn_id)
-                .unwrap_or(false)
+            && ((self
+                .anchor_signal
+                .urgent
+                .load(std::sync::atomic::Ordering::SeqCst)
+                && self.anchor_at.elapsed() >= TICK)
+                || (self.anchor_at.elapsed() >= REANCHOR
+                    && self
+                        .shared
+                        .store
+                        .activity_needs_anchor(self.turn_id)
+                        .unwrap_or(false)))
         {
+            // Clear before IO: an ACK arriving during deletion/send remains pending.
+            self.anchor_signal
+                .urgent
+                .store(false, std::sync::atomic::Ordering::SeqCst);
             let message = self.message.expect("checked receipt");
             if !matches!(
                 self.shared
@@ -573,6 +606,7 @@ mod tests {
                 phase: Arc::new(StdMutex::new(Phase::Running)),
                 cancel: CancellationToken::new(),
                 cleanup_started: false,
+                anchor_signal: Arc::new(AnchorSignal::default()),
                 frame: 0,
                 last_text: String::new(),
                 anchor_at: Instant::now(),
@@ -881,6 +915,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn accepted_update_reanchors_before_normal_age_and_many_signals_coalesce() {
+        let (mut a, _dir, server) =
+            fixture(vec![delivered(11), deleted(), delivered(12), deleted()]).await;
+        a.tick().await;
+        a.shared.store.activity_dirty(a.key).unwrap();
+        a.anchor_at = Instant::now() - TICK;
+        a.tick().await; // Untrusted generic ingress cannot bypass normal 18s age.
+        assert_eq!(a.message, Some(11));
+        let handle = ActivityHandle {
+            anchor_signal: a.anchor_signal.clone(),
+            telegram: a.shared.telegram.clone(),
+            chat_id: a.key.chat_id,
+            phase: a.phase.clone(),
+            cancel: a.cancel.clone(),
+            state: Arc::new(Mutex::new(a)),
+        };
+        for _ in 0..49 {
+            handle.accepted_update();
+        }
+        {
+            let mut a = handle.state.lock().await;
+            a.tick().await;
+            assert_eq!(a.message, Some(12));
+            assert!(a.anchor_at.elapsed() < REANCHOR);
+            for _ in 0..49 {
+                a.tick().await;
+            }
+        }
+        handle.stop().await;
+        handle.accepted_update();
+        handle.state.lock().await.tick().await;
+        assert_eq!(server.join().unwrap().len(), 5); // one replacement, own cleanup
+    }
+
+    #[tokio::test]
+    async fn urgent_unknown_delete_never_creates_a_replacement() {
+        let (mut a, _dir, server) = fixture(vec![
+            delivered(11),
+            (502, serde_json::json!({"ok":false})),
+            deleted(),
+        ])
+        .await;
+        a.tick().await;
+        a.anchor_signal
+            .urgent
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        a.anchor_at = Instant::now() - TICK;
+        a.tick().await;
+        assert!(a.disabled);
+        a.tick().await;
+        assert_eq!(a.message, Some(11));
+        a.stop().await;
+        assert_eq!(server.join().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
     async fn rate_limit_defers_and_unknown_send_never_replays() {
         let limited = (
             429,
@@ -957,6 +1047,7 @@ mod tests {
             .unwrap();
         let shared = a.shared.clone();
         let handle = ActivityHandle {
+            anchor_signal: a.anchor_signal.clone(),
             telegram: a.shared.telegram.clone(),
             chat_id: a.key.chat_id,
             phase: a.phase.clone(),
@@ -1003,6 +1094,7 @@ mod tests {
         a.anchor_at = Instant::now() - REANCHOR;
         let shared = a.shared.clone();
         let handle = ActivityHandle {
+            anchor_signal: a.anchor_signal.clone(),
             telegram: a.shared.telegram.clone(),
             chat_id: a.key.chat_id,
             phase: a.phase.clone(),
@@ -1157,6 +1249,7 @@ mod tests {
             .await
             .unwrap();
         let handle = ActivityHandle {
+            anchor_signal: a.anchor_signal.clone(),
             telegram: a.shared.telegram.clone(),
             chat_id: a.key.chat_id,
             phase: a.phase.clone(),

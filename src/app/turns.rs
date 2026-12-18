@@ -144,7 +144,9 @@ pub(super) async fn process_turn(
 
     let (steer_tx, steer_rx) = mpsc::unbounded_channel();
     if queued.request.review_mode.is_none() {
+        let activity = sink.lock().await.activity.clone();
         *steer_slot.lock().expect("steer mutex poisoned") = Some(ActiveTurnSteerHandle {
+            activity,
             turn_id,
             sender: steer_tx,
         });
