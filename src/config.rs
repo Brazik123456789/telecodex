@@ -59,6 +59,9 @@ pub struct TelegramConfig {
     /// Accept versioned material batches only from an explicitly trusted broker.
     #[serde(default)]
     pub trusted_broker: bool,
+    /// Opaque prepared-material steering; persistent trusted brokers only, opt-in.
+    #[serde(default)]
+    pub prepared_material_steer_v1: bool,
     pub bot_token: Option<String>,
     pub bot_token_env: Option<String>,
     pub bot_token_file: Option<PathBuf>,
@@ -288,6 +291,9 @@ impl TelegramConfig {
                 .any(|p| !p.is_absolute())
         {
             bail!("conversation catalog source cwd aliases must be at most 16 absolute paths");
+        }
+        if self.prepared_material_steer_v1 && (!self.trusted_broker || self.question_retention_v1) {
+            bail!("prepared_material_steer_v1 requires trusted_broker without OWN retention");
         }
         if self.conversation_catalog_v1 && !self.trusted_broker {
             bail!("conversation_catalog_v1 requires trusted_broker");
@@ -654,6 +660,22 @@ mod tests {
 #[cfg(test)]
 mod broker_config_tests {
     use super::*;
+    #[test]
+    fn prepared_steer_is_opt_in_and_disallows_retention_transport() {
+        let legacy: TelegramConfig = toml::from_str("").unwrap();
+        assert!(!legacy.prepared_material_steer_v1);
+        for (extra, accepted) in [
+            ("", false),
+            ("trusted_broker=true", true),
+            ("trusted_broker=true\nquestion_retention_v1=true", false),
+        ] {
+            let config: TelegramConfig = toml::from_str(&format!(
+                "prepared_material_steer_v1=true\napi_base=\"http://127.0.0.1:19000\"\n{extra}"
+            ))
+            .unwrap();
+            assert_eq!(config.validate_broker_endpoint().is_ok(), accepted);
+        }
+    }
     #[test]
     fn question_retention_is_default_off_and_requires_pinned_private_configuration() {
         let legacy: TelegramConfig = toml::from_str("questions_v2=true").unwrap();

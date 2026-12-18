@@ -428,6 +428,10 @@ impl App {
                 "qualified question reply requires question v2 trusted broker and no material batch"
             );
         }
+        let prepared_steer = update.prepared_material_steer_prompt(
+            self.shared.config.telegram.trusted_broker,
+            self.shared.config.telegram.prepared_material_steer_v1,
+        );
         let question_proof = update.brazikai_question_reply;
         let batch = update.brazikai_batch;
         if let Some(callback) = update.callback_query {
@@ -523,6 +527,14 @@ impl App {
         let session = self.maybe_assign_session_title_from_text(session, text)?;
         self.announce_session_if_switched(from.id, &message.chat, session.key, &session)
             .await?;
+        if let Some(prompt) = &prepared_steer {
+            if self
+                .try_steer_active_turn(session.key, from.id, prompt)
+                .await?
+            {
+                return Ok(());
+            }
+        }
         if !material_only
             && is_text_only_steer_candidate(&message, text)
             && self

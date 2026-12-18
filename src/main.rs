@@ -30,6 +30,7 @@ async fn main() -> Result<()> {
             serde_json::json!({
                 "protocol":"brazikai-broker", "schema":1, "batch_versions":[1],
                 "material_only_controls":true, "activity_indicator":1,
+                "prepared_material_steer_protocols":[1], "prepared_material_steer_default":0,
                 "question_protocols":[2], "question_protocol_default":1,
                 "activity_send_protocols":[1], "activity_send_default":0,
                 "question_retention_protocols":[1], "question_retention_default":0,
