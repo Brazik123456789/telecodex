@@ -590,31 +590,50 @@ async fn accept(
     }
 }
 
+fn summary(sets: &[QuestionSet]) -> String {
+    if sets.is_empty() {
+        return "Сейчас в этом диалоге нет сохранённых вопросов от Codex.".into();
+    }
+    let mut lines = vec!["Сохранённые вопросы от Codex".to_string()];
+    for set in sets {
+        let count = set.items.iter().filter(|i| i.answer.is_some()).count();
+        lines.push(format!(
+            "\nСохранено ответов: {} из {}.",
+            count,
+            set.items.len()
+        ));
+        for item in &set.items {
+            let question = &set.request.questions[item.index];
+            let state = if set.revoked {
+                "Вопрос отменён."
+            } else if item.answer.is_some() {
+                // A local answer and a Telegram question receipt do not prove native acceptance.
+                "Ответ сохранён; передачу Codex проверьте через /status."
+            } else if item.delivery == "received" {
+                "Ответ пока не сохранён."
+            } else {
+                "Публикация исходного вопроса не подтверждена. Проверьте /status."
+            };
+            lines.push(format!(
+                "\n{}. {}\n{}\n{}",
+                item.index + 1,
+                question.header,
+                question.question,
+                state
+            ));
+        }
+    }
+    lines.push("\nЧтобы ответить, найдите исходное сообщение с вопросом и ответьте на него свайпом или через «Ответить». На эту сводку отвечать не нужно. После перезапуска или обрыва связи сначала проверьте /status: сохранённые ответы автоматически повторно не отправляются.".into());
+    lines.join("\n")
+}
+
 pub(super) async fn show(shared: Arc<AppShared>, message: &Message, user: i64) -> Result<()> {
     let key = SessionKey::new(message.chat.id, message.message_thread_id);
     let sets = shared.store.question_sets_for_owner(key, user)?;
-    let mut lines=vec!["Вопросы Codex: ответы и receipts сохранены. После restart открытый RPC не восстанавливается; UNKNOWN не повторяется.".to_string()];
-    for set in sets {
-        let count = set.items.iter().filter(|i| i.answer.is_some()).count();
-        let received = set
-            .items
-            .iter()
-            .filter(|i| i.delivery == "received")
-            .count();
-        lines.push(format!(
-            "Набор: ответов {} из {}; receipts {} из {}; {}.",
-            count,
-            set.items.len(),
-            received,
-            set.items.len(),
-            if set.revoked {
-                "отменён"
-            } else {
-                "проверяйте исходную работу через /status"
-            }
-        ));
+    for part in split_text(&summary(&sets), 4000) {
+        notice(&shared, message, &part).await?;
     }
-    notice(&shared, message, &lines.join("\n")).await
+    Ok(())
 }
 
 #[cfg(test)]
@@ -626,6 +645,62 @@ mod tests {
             request_id:NativeRequestId::String("request".into()),revoked:false,items:Vec::new(),
             request:serde_json::from_value(serde_json::json!({"threadId":"thread","turnId":"turn","itemId":"item","isBlocking":true,
                 "questions":[{"id":"first","header":"Header <&>","question":"Question 🌿","options":[{"label":"Yes","description":"Safe <&>"}]}]})).unwrap()}
+    }
+
+    #[test]
+    fn empty_summary_is_scoped_to_this_conversation() {
+        assert_eq!(
+            summary(&[]),
+            "Сейчас в этом диалоге нет сохранённых вопросов от Codex."
+        );
+    }
+
+    #[test]
+    fn summary_does_not_confuse_question_delivery_with_answer_acceptance() {
+        let mut set = sample();
+        set.items.push(crate::store::questions::QuestionItem {
+            id: "first".into(),
+            index: 0,
+            message_id: Some(12),
+            delivery: "received".into(),
+            answer: None,
+            revision: 0,
+        });
+        let unanswered = summary(&[set.clone()]);
+        assert!(unanswered.contains("Question 🌿"));
+        assert!(unanswered.contains("Ответ пока не сохранён."));
+        assert!(unanswered.contains("Сохранено ответов: 0 из 1."));
+        assert!(unanswered.contains("исходное сообщение"));
+        assert!(unanswered.contains("автоматически повторно не отправляются"));
+        set.items[0].answer = Some("Yes".into());
+        let saved = summary(&[set.clone()]);
+        assert!(saved.contains("Сохранено ответов: 1 из 1."));
+        assert!(saved.contains("Ответ сохранён; передачу Codex проверьте через /status."));
+        assert!(!saved.contains("передача подтверждена"));
+        set.revoked = true;
+        let revoked = summary(&[set]);
+        assert!(revoked.contains("Вопрос отменён."));
+        assert!(!revoked.contains("Ответ сохранён;"));
+    }
+
+    #[test]
+    fn summary_holds_unconfirmed_question_publication_in_plain_language() {
+        for delivery in ["prepared", "sending", "unknown"] {
+            let mut set = sample();
+            set.items.push(crate::store::questions::QuestionItem {
+                id: "first".into(),
+                index: 0,
+                message_id: None,
+                delivery: delivery.into(),
+                answer: None,
+                revision: 0,
+            });
+            let text = summary(&[set]);
+            assert!(text.contains("Публикация исходного вопроса не подтверждена."));
+            for technical in ["RPC", "receipt", "UNKNOWN", "restart"] {
+                assert!(!text.contains(technical));
+            }
+        }
     }
 
     #[test]
