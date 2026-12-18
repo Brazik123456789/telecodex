@@ -178,6 +178,11 @@ impl TelegramClient {
         Ok(())
     }
 
+    pub async fn group_result(&self, response: &serde_json::Value) -> Result<()> {
+        let _: bool = self.post("brazikaiGroupResult", Some(response)).await?;
+        Ok(())
+    }
+
     pub async fn send_message(&self, request: SendMessage) -> Result<Message> {
         let chat_id = request.chat_id;
         self.post_outbound(chat_id, "sendMessage", Some(&request))
@@ -1169,6 +1174,10 @@ struct ResponseParameters {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Update {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brazikai_group_input: Option<crate::group::Input>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brazikai_group_control: Option<crate::group::Control>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brazikai_ui_publication: Option<UiPublication>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

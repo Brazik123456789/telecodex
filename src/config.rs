@@ -62,6 +62,10 @@ pub struct TelegramConfig {
     /// Opaque prepared-material steering; persistent trusted brokers only, opt-in.
     #[serde(default)]
     pub prepared_material_steer_v1: bool,
+    #[serde(default)]
+    pub group_material_v1: bool,
+    #[serde(default)]
+    pub group_control_v1: bool,
     pub bot_token: Option<String>,
     pub bot_token_env: Option<String>,
     pub bot_token_file: Option<PathBuf>,
@@ -291,6 +295,11 @@ impl TelegramConfig {
                 .any(|p| !p.is_absolute())
         {
             bail!("conversation catalog source cwd aliases must be at most 16 absolute paths");
+        }
+        if (self.group_material_v1 || self.group_control_v1)
+            && (!self.trusted_broker || !self.prepared_material_steer_v1)
+        {
+            bail!("group protocols require trusted prepared-material broker");
         }
         if self.prepared_material_steer_v1 && (!self.trusted_broker || self.question_retention_v1) {
             bail!("prepared_material_steer_v1 requires trusted_broker without OWN retention");

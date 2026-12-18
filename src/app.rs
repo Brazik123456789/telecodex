@@ -22,6 +22,7 @@ mod activity;
 mod auth;
 mod conversation_control;
 mod forum;
+mod groups;
 mod icons;
 mod io;
 mod presentation;
@@ -429,6 +430,13 @@ impl App {
     }
 
     async fn process_update(&self, update: crate::telegram::Update) -> Result<()> {
+        if update.brazikai_group_control.is_some() {
+            return self.process_group_control(&update).await;
+        }
+        if update.brazikai_group_input.is_some() {
+            return self.process_group_input(update).await;
+        }
+
         if let Some(hint) = &update.brazikai_ui_publication {
             // No Message is fabricated. A stale/foreign hint cannot publish, dispatch or rearm.
             if !self.shared.config.telegram.trusted_broker

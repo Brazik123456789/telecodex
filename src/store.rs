@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod groups;
 pub mod question_retention;
 pub mod questions;
 use std::{
@@ -69,6 +70,7 @@ impl Store {
         store.init_question_schema()?;
         store.init_question_retention_schema()?;
         store.init_activity_send_schema()?;
+        store.init_group_schema()?;
         let stale_cutoff = stale_instance_cutoff();
         store.claim_instance_lock(&stale_cutoff)?;
         store.backfill_question_retention_origin()?;
@@ -496,6 +498,10 @@ impl Store {
         creator_user_id: i64,
         defaults: &SessionDefaults,
     ) -> Result<SessionRecord> {
+        anyhow::ensure!(
+            !self.group_scope_closed(key)?,
+            "scope was transferred; use its current destination"
+        );
         if let Some(existing) = self.get_session(key)? {
             return Ok(existing);
         }
@@ -597,7 +603,25 @@ impl Store {
         key: SessionKey,
         codex_thread_id: &str,
     ) -> Result<()> {
-        self.update_session_field(key,"UPDATE sessions SET manual_generation=manual_generation+1,question_epoch=question_epoch+CASE WHEN codex_thread_id IS NOT ?3 THEN 1 ELSE 0 END,codex_thread_id=?3,force_fresh_thread=0,updated_at=?4 WHERE chat_id=?1 AND thread_id=?2",params![key.chat_id,key.thread_id,codex_thread_id,now_string()])
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let session: i64 = tx.query_row(
+            "SELECT id FROM sessions WHERE chat_id=?1 AND thread_id=?2 AND busy=0",
+            params![key.chat_id, key.thread_id],
+            |r| r.get(0),
+        )?;
+        let duplicate: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE codex_thread_id=?1 AND id!=?2)",
+            params![codex_thread_id, session],
+            |r| r.get(0),
+        )?;
+        anyhow::ensure!(
+            !duplicate,
+            "native thread is already bound to another scope; explicit transfer required"
+        );
+        tx.execute("UPDATE sessions SET manual_generation=manual_generation+1,question_epoch=question_epoch+CASE WHEN codex_thread_id IS NOT ?2 THEN 1 ELSE 0 END,codex_thread_id=?2,force_fresh_thread=0,updated_at=?3 WHERE id=?1",params![session,codex_thread_id,now_string()])?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Commit a verified catalog attachment with all local fences in one transaction.
@@ -1202,7 +1226,11 @@ impl Store {
         owner: i64,
     ) -> Result<bool> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM turns t JOIN sessions s ON s.id=t.session_id WHERE t.id=?1 AND t.status='running' AND t.instance_id=?2 AND t.from_user_id=?3 AND s.creator_user_id=?3 AND s.chat_id=?4 AND s.thread_id=?5 AND s.busy=1)", params![turn,self.instance_id,owner,key.chat_id,key.thread_id], |r|r.get(0))?)
+        let owner_turn:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM turns t JOIN sessions s ON s.id=t.session_id WHERE t.id=?1 AND t.status='running' AND t.instance_id=?2 AND t.from_user_id=?3 AND s.creator_user_id=?3 AND s.chat_id=?4 AND s.thread_id=?5 AND s.busy=1)", params![turn,self.instance_id,owner,key.chat_id,key.thread_id], |r|r.get(0))?;
+        if owner_turn {
+            return Ok(true);
+        }
+        Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM group_turn_authority a JOIN turns t ON t.id=a.turn_id AND t.session_id=a.session_id JOIN sessions s ON s.id=a.session_id JOIN group_bindings b ON b.session_id=s.id AND b.binding_epoch=a.binding_epoch WHERE t.id=?1 AND t.status='running' AND t.instance_id=?2 AND a.owner_id=?3 AND b.owner_id=?3 AND s.creator_user_id=?3 AND t.from_user_id=a.author_id AND s.chat_id=?4 AND s.thread_id=?5 AND b.chat_id=?4 AND b.thread_id=?5 AND s.busy=1)",params![turn,self.instance_id,owner,key.chat_id,key.thread_id],|r|r.get(0))?)
     }
 
     #[cfg(test)]
