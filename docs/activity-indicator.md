@@ -163,9 +163,10 @@ Runner/Store/turn callbacks; отдельный observer, proxy или Telegram 
 
 Сразу появляется отдельное временное сообщение `🖥 Codex · этот хост · подготовка
 материалов`; реальная транскрипция имеет отдельный статичный статус. После подтверждённого ACK запуска
-native turn точки `работаю.` / `работаю..` / `работаю...` меняются раз в 4 секунды
-(не чаще 15 правок в минуту; общий per-chat/global limiter дополнительно ограничивает
-вызовы). Это поддерживаемый текстовый spinner, а не плавная клиентская GIF-анимация.
+native turn Running показывает ровно стандартный Unicode `💬` для всех providers/hosts
+(fork Issue25 / BrazikAI108 заменяет прежние движущиеся точки). Неизменные ticks
+не отправляют edits; bounded reanchor после commentary и cleanup сохраняются.
+Клиентская анимация или custom emoji не гарантируются.
 Новые media/Premium/custom emoji зависимости не нужны. `sendMessageDraft` не выбран:
 его Thinking UI ограничен private chat, не даёт общего для групп durable ID и
 подтверждённого немедленного удаления. Answer draft и activity не конкурируют.
@@ -230,7 +231,7 @@ cleanup/final/receipt-scope tests сохраняются. Это не live Teleg
 Phase рендерится повторно **после** local permit, непосредственно перед intent/HTTP,
 как для initial send, так и для edit. Pre-wait preview используется только для
 пропуска неизменного статуса; `last_text` хранит реально отправленный текст.
-Поэтому queued Running не публикуется позднее как «работаю», если к permit
+Поэтому queued Running не публикуется позднее как `💬`, если к permit
 runtime уже перешёл в Waiting/Paused/UNKNOWN. Очередной stop всё так же отменяет
 положительно pre-HTTP вызов, без retry после неопределённой отправки.
 
