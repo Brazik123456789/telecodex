@@ -21,8 +21,20 @@ pub(super) enum Phase {
     Stopped,
 }
 
+#[derive(Default, Clone, Copy)]
+struct SegmentState {
+    suspended: bool,
+    final_published: bool,
+    final_streaming: bool,
+    continuation: bool,
+    terminal: bool,
+    fenced: bool,
+}
 #[derive(Default)]
 struct AnchorSignal {
+    lifetime: CancellationToken,
+    segment: StdMutex<CancellationToken>,
+    status: StdMutex<SegmentState>,
     urgent: std::sync::atomic::AtomicBool,
     wake: tokio::sync::Notify,
 }
@@ -55,18 +67,54 @@ pub(super) struct ActivityHandle {
 impl ActivityHandle {
     // Only the exact active turn's accepted owner update calls this, after ACK.
     pub(super) fn accepted_update(&self) {
-        if self.cancel.is_cancelled() {
+        let mut status = self.anchor_signal.status.lock().unwrap();
+        if status.terminal || status.fenced || self.anchor_signal.lifetime.is_cancelled() {
             return;
+        }
+        if status.suspended || status.final_streaming {
+            status.continuation = true;
         }
         self.anchor_signal
             .urgent
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.anchor_signal.wake.notify_one();
     }
+    pub(super) fn begin_final(&self) {
+        self.anchor_signal.status.lock().unwrap().final_streaming = true;
+    }
+    pub(super) fn final_published(&self) {
+        self.anchor_signal.status.lock().unwrap().final_published = true;
+        self.anchor_signal.wake.notify_one();
+    }
+    pub(super) async fn suspend_for_final(&self) {
+        {
+            let mut status = self.anchor_signal.status.lock().unwrap();
+            if status.terminal {
+                return;
+            }
+            status.suspended = true;
+            status.final_streaming = false;
+            status.final_published = false;
+        }
+        self.anchor_signal.segment.lock().unwrap().cancel();
+        let lease = self.telegram.begin_activity_cleanup(self.chat_id);
+        let result = tokio::time::timeout(IO_DEADLINE, async {
+            let mut activity = self.state.lock().await;
+            let safe = activity.cleanup_anchor(&lease).await;
+            safe && !activity.disabled
+        })
+        .await;
+        if !matches!(result, Ok(true)) {
+            self.anchor_signal.status.lock().unwrap().fenced = true;
+        }
+    }
     pub(super) fn phase(&self, phase: Phase) {
         set_phase(&self.phase, phase);
     }
     pub(super) async fn stop(&self) {
+        self.anchor_signal.status.lock().unwrap().terminal = true;
+        self.anchor_signal.lifetime.cancel();
+        self.anchor_signal.segment.lock().unwrap().cancel();
         // Priority exists before cancellation/mutex wait and expires with this stop.
         let cleanup = self.telegram.begin_activity_cleanup(self.chat_id);
         // Cancel positively pre-HTTP waits before trying to acquire a tick's mutex.
@@ -102,14 +150,19 @@ impl Activity {
         let telegram = shared.telegram.clone();
         let cancel = turn_cancel.child_token();
         let phase = Arc::new(StdMutex::new(Phase::Preparing));
-        let anchor_signal = Arc::new(AnchorSignal::default());
+        let segment = cancel.child_token();
+        let anchor_signal = Arc::new(AnchorSignal {
+            lifetime: cancel.clone(),
+            segment: StdMutex::new(segment.clone()),
+            ..Default::default()
+        });
         let activity = Arc::new(Mutex::new(Self {
             shared,
             key,
             turn_id,
             message: None,
             phase: phase.clone(),
-            cancel: cancel.clone(),
+            cancel: segment,
             cleanup_started: false,
             anchor_signal: anchor_signal.clone(),
             frame: 0,
@@ -171,8 +224,16 @@ impl Activity {
             return;
         }
         self.cleanup_started = true;
+        self.anchor_signal.status.lock().unwrap().terminal = true;
+        self.anchor_signal.lifetime.cancel();
         self.cancel.cancel();
         self.phase(Phase::Stopped);
+        if !self.anchor_signal.status.lock().unwrap().fenced {
+            self.cleanup_anchor(lease).await;
+        }
+    }
+
+    async fn cleanup_anchor(&mut self, lease: &ActivityCleanupLease) -> bool {
         // Cleanup is cosmetic. Keep the durable receipt on failure for startup recovery.
         if let Some(message) = self.message {
             let cleanup = async {
@@ -197,21 +258,44 @@ impl Activity {
                     false
                 }
             };
-            if matches!(tokio::time::timeout(IO_DEADLINE, cleanup).await, Ok(true)) {
-                self.message = None;
-                if self.shared.config.telegram.activity_send_v1 {
-                    let _ =
-                        self.shared
-                            .store
-                            .retire_activity_anchor(self.turn_id, self.key, message);
-                } else {
-                    let _ = self.shared.store.activity_clear(self.turn_id);
-                }
+            if !matches!(tokio::time::timeout(IO_DEADLINE, cleanup).await, Ok(true)) {
+                return false;
             }
+            let retired = if self.shared.config.telegram.activity_send_v1 {
+                self.shared
+                    .store
+                    .retire_activity_anchor(self.turn_id, self.key, message)
+            } else {
+                self.shared.store.activity_clear(self.turn_id)
+            };
+            if retired.is_err() {
+                return false;
+            }
+            self.message = None;
         }
+        true
     }
 
     async fn tick(&mut self) {
+        {
+            let mut status = self.anchor_signal.status.lock().unwrap();
+            if status.terminal || status.fenced || self.anchor_signal.lifetime.is_cancelled() {
+                return;
+            }
+            if status.suspended {
+                if !status.final_published
+                    || !status.continuation
+                    || self.disabled
+                    || self.message.is_some()
+                {
+                    return;
+                }
+                self.cancel = self.anchor_signal.lifetime.child_token();
+                *self.anchor_signal.segment.lock().unwrap() = self.cancel.clone();
+                status.suspended = false;
+                status.continuation = false;
+            }
+        }
         if self.disabled
             || self.current_phase() == Phase::Stopped
             || self.backoff.is_some_and(|t| t > Instant::now())
@@ -594,6 +678,13 @@ mod tests {
         } else {
             71
         };
+        let lifetime = CancellationToken::new();
+        let segment = lifetime.child_token();
+        let anchor_signal = Arc::new(AnchorSignal {
+            lifetime,
+            segment: StdMutex::new(segment.clone()),
+            ..Default::default()
+        });
         (
             Activity {
                 shared: app.shared,
@@ -604,9 +695,9 @@ mod tests {
                 turn_id,
                 message: None,
                 phase: Arc::new(StdMutex::new(Phase::Running)),
-                cancel: CancellationToken::new(),
+                cancel: segment,
                 cleanup_started: false,
-                anchor_signal: Arc::new(AnchorSignal::default()),
+                anchor_signal,
                 frame: 0,
                 last_text: String::new(),
                 anchor_at: Instant::now(),
@@ -947,6 +1038,106 @@ mod tests {
         handle.accepted_update();
         handle.state.lock().await.tick().await;
         assert_eq!(server.join().unwrap().len(), 5); // one replacement, own cleanup
+    }
+
+    #[tokio::test]
+    async fn final_item_suspends_then_qualified_continuation_rearms_once_after_publication() {
+        let (mut a, _dir, server) = fixture_protocol(
+            vec![
+                delivered(11),
+                deleted(),
+                delivered(12),
+                delivered(13),
+                deleted(),
+                delivered(14),
+            ],
+            true,
+        )
+        .await;
+        a.tick().await;
+        let handle = ActivityHandle {
+            anchor_signal: a.anchor_signal.clone(),
+            telegram: a.shared.telegram.clone(),
+            chat_id: a.key.chat_id,
+            phase: a.phase.clone(),
+            cancel: a.anchor_signal.lifetime.clone(),
+            state: Arc::new(Mutex::new(a)),
+        };
+        handle.suspend_for_final().await;
+        handle.accepted_update(); // ACK during final streaming is deferred.
+        handle.state.lock().await.tick().await;
+        assert!(handle.state.lock().await.message.is_none());
+        handle
+            .state
+            .lock()
+            .await
+            .shared
+            .telegram
+            .send_message(SendMessage::html(1, Some(2), "Final item one".into()))
+            .await
+            .unwrap();
+        handle.final_published();
+        handle.phase(Phase::Waiting); // Pending questions remain honest across rearm.
+        handle.state.lock().await.tick().await;
+        assert_eq!(handle.state.lock().await.message, Some(13));
+        handle.accepted_update(); // Coalesced; no duplicate immediate marker.
+        handle.state.lock().await.tick().await;
+        handle.suspend_for_final().await;
+        handle
+            .state
+            .lock()
+            .await
+            .shared
+            .telegram
+            .send_message(SendMessage::html(1, Some(2), "Final item two".into()))
+            .await
+            .unwrap();
+        handle.final_published();
+        handle.stop().await;
+        handle.accepted_update();
+        handle.state.lock().await.tick().await; // captured late ACK after terminal cannot rearm.
+        let calls = server.join().unwrap();
+        assert!(calls[3].0.contains("/deleteMessage "));
+        assert_eq!(calls[4].1["text"], "Final item one");
+        assert!(calls[5].1["text"].as_str().unwrap().contains("жду"));
+        assert!(calls[6].0.contains("/deleteMessage "));
+        assert_eq!(calls[7].1["text"], "Final item two");
+        assert_eq!(calls.len(), 8);
+    }
+
+    #[tokio::test]
+    async fn unknown_final_cleanup_fences_rearm_but_preserves_final() {
+        let (mut a, _dir, server) = fixture(vec![
+            delivered(11),
+            (502, serde_json::json!({"ok":false})),
+            delivered(11),
+            delivered(12),
+        ])
+        .await;
+        a.tick().await;
+        let handle = ActivityHandle {
+            anchor_signal: a.anchor_signal.clone(),
+            telegram: a.shared.telegram.clone(),
+            chat_id: a.key.chat_id,
+            phase: a.phase.clone(),
+            cancel: a.anchor_signal.lifetime.clone(),
+            state: Arc::new(Mutex::new(a)),
+        };
+        handle.suspend_for_final().await;
+        handle.final_published();
+        handle.accepted_update();
+        handle.state.lock().await.tick().await;
+        handle
+            .state
+            .lock()
+            .await
+            .shared
+            .telegram
+            .send_message(SendMessage::html(1, Some(2), "Useful final answer".into()))
+            .await
+            .unwrap();
+        handle.stop().await;
+        assert_eq!(server.join().unwrap().len(), 5);
     }
 
     #[tokio::test]

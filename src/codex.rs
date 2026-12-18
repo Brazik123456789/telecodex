@@ -56,6 +56,10 @@ pub struct AvailableModel {
 }
 #[derive(Debug, Clone)]
 pub enum CodexEvent {
+    /// Explicit same-thread/current-turn work; never inferred from unscoped text.
+    QualifiedWork,
+    CommentaryPublished,
+    TurnEnded,
     Progress(String),
     AssistantText(String),
     CommentaryCompleted(String),
@@ -901,6 +905,40 @@ where
     F: FnMut(CodexEvent) -> Fut,
     Fut: std::future::Future<Output = Result<CodexEventOutcome>>,
 {
+    let exact_work_scope = summary
+        .codex_thread_id
+        .as_deref()
+        .is_some_and(|thread| params.get("threadId").and_then(Value::as_str) == Some(thread))
+        && active_turn_id
+            .as_deref()
+            .is_some_and(|turn| params.get("turnId").and_then(Value::as_str) == Some(turn));
+    let nonfinal_item = matches!(method, "item/started" | "item/completed")
+        && params.get("item").is_some_and(|item| {
+            matches!(
+                item.get("type").and_then(Value::as_str),
+                Some("reasoning" | "commandExecution")
+            ) || item.get("type").and_then(Value::as_str) == Some("agentMessage")
+                && item.get("phase").and_then(Value::as_str) == Some("commentary")
+        });
+    let active_status = method == "thread/status/changed"
+        && params.pointer("/status/type").and_then(Value::as_str) == Some("active")
+        && !params
+            .pointer("/status/activeFlags")
+            .and_then(Value::as_array)
+            .is_some_and(|flags| {
+                flags.iter().any(|flag| {
+                    matches!(
+                        flag.as_str(),
+                        Some("waitingOnApproval" | "waitingOnUserInput")
+                    )
+                })
+            });
+    let final_composition = method == "item/started"
+        && params.pointer("/item/type").and_then(Value::as_str) == Some("agentMessage")
+        && params.pointer("/item/phase").and_then(Value::as_str) == Some("final_answer");
+    if exact_work_scope && (nonfinal_item || final_composition || active_status) {
+        let _ = on_event(CodexEvent::QualifiedWork).await?;
+    }
     match method {
         "thread/started" => {
             if let Some(thread_id) = params
@@ -942,6 +980,7 @@ where
                 }
                 *active_turn_id = None;
                 *turn_completed = true;
+                let _ = on_event(CodexEvent::TurnEnded).await?;
             }
         }
         "thread/status/changed" => {
@@ -978,6 +1017,7 @@ where
             {
                 *active_turn_id = None;
                 *turn_completed = true;
+                let _ = on_event(CodexEvent::TurnEnded).await?;
             }
         }
         "item/agentMessage/delta" => {
@@ -1025,6 +1065,11 @@ where
                             _ => CodexEvent::AssistantText(text),
                         };
                         let _ = on_event(event).await?;
+                        if exact_work_scope
+                            && item.get("phase").and_then(Value::as_str) == Some("commentary")
+                        {
+                            let _ = on_event(CodexEvent::CommentaryPublished).await?;
+                        }
                         // An answer can precede more work, steering or lifecycle hooks.
                         // Keep listening until the owning native turn really ends.
                     }
@@ -1144,7 +1189,7 @@ where
     loop {
         tokio::select! {
           _=cancel.cancelled()=>{terminate_child(&mut child).await; let _=stderr_task.await; bail!("codex turn cancelled");}
-          next_line=stdout_lines.next_line()=>{match next_line.context("reading codex stdout failed")?{Some(line)=>{if let Some(event)=parse_exec_event(&line)?{match &event{CodexEvent::ThreadStarted(thread_id)=>summary.codex_thread_id=Some(thread_id.clone()),CodexEvent::AssistantText(text)|CodexEvent::CommentaryCompleted(text)|CodexEvent::FinalAnswerCompleted(text)=>summary.assistant_text=text.clone(),CodexEvent::BeforeProviderWrite{..}|CodexEvent::RuntimeState(_)|CodexEvent::FinalAnswerStarted|CodexEvent::Progress(_)|CodexEvent::ApprovalRequest(_)|CodexEvent::UserInputRequest { .. }|CodexEvent::UserInputClosed(_)|CodexEvent::UserInputAnswered(_)=>{}} let _ = on_event(event).await?;}},None=>break,}}
+          next_line=stdout_lines.next_line()=>{match next_line.context("reading codex stdout failed")?{Some(line)=>{if let Some(event)=parse_exec_event(&line)?{match &event{CodexEvent::ThreadStarted(thread_id)=>summary.codex_thread_id=Some(thread_id.clone()),CodexEvent::AssistantText(text)|CodexEvent::CommentaryCompleted(text)|CodexEvent::FinalAnswerCompleted(text)=>summary.assistant_text=text.clone(),CodexEvent::QualifiedWork|CodexEvent::CommentaryPublished|CodexEvent::TurnEnded|CodexEvent::BeforeProviderWrite{..}|CodexEvent::RuntimeState(_)|CodexEvent::FinalAnswerStarted|CodexEvent::Progress(_)|CodexEvent::ApprovalRequest(_)|CodexEvent::UserInputRequest { .. }|CodexEvent::UserInputClosed(_)|CodexEvent::UserInputAnswered(_)=>{}} let _ = on_event(event).await?;}},None=>break,}}
         }
     }
     let status = child.wait().await.context("waiting for codex failed")?;
@@ -2870,5 +2915,89 @@ while True:
         ));
         assert!(matches!(events[4], CodexEvent::FinalAnswerStarted));
         assert!(!completed); // Cosmetic phase changes never close the native turn.
+    }
+    #[tokio::test]
+    async fn continuation_work_requires_explicit_same_thread_and_active_turn_scope() {
+        let mut summary = RunSummary {
+            codex_thread_id: Some("thread".into()),
+            assistant_text: String::new(),
+            stderr_text: String::new(),
+        };
+        let mut active = Some("turn".to_string());
+        let mut error = None;
+        let mut completed = false;
+        let mut answer = false;
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let observed = events.clone();
+        let mut emit = move |event| {
+            observed.lock().unwrap().push(event);
+            async { Ok(CodexEventOutcome::None) }
+        };
+        for (thread, turn) in [
+            (Some("thread"), Some("turn")),
+            (Some("foreign"), Some("turn")),
+            (Some("thread"), Some("stale")),
+            (None, Some("turn")),
+            (Some("thread"), None),
+        ] {
+            let mut params = json!({"item":{"type":"reasoning"}});
+            if let Some(thread) = thread {
+                params["threadId"] = json!(thread);
+            }
+            if let Some(turn) = turn {
+                params["turnId"] = json!(turn);
+            }
+            handle_notification(
+                "item/started",
+                &params,
+                &mut summary,
+                &mut active,
+                &mut error,
+                &mut completed,
+                &mut answer,
+                &mut emit,
+            )
+            .await
+            .unwrap();
+        }
+        handle_notification(
+            "turn/completed",
+            &json!({"threadId":"thread","turn":{"id":"turn","status":"completed"}}),
+            &mut summary,
+            &mut active,
+            &mut error,
+            &mut completed,
+            &mut answer,
+            &mut emit,
+        )
+        .await
+        .unwrap();
+        handle_notification(
+            "item/started",
+            &json!({"threadId":"thread","turnId":"turn","item":{"type":"reasoning"}}),
+            &mut summary,
+            &mut active,
+            &mut error,
+            &mut completed,
+            &mut answer,
+            &mut emit,
+        )
+        .await
+        .unwrap();
+        let events = events.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, CodexEvent::QualifiedWork))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, CodexEvent::TurnEnded))
+                .count(),
+            1
+        );
     }
 }
