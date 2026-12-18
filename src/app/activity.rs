@@ -320,16 +320,23 @@ impl Activity {
                 .urgent
                 .store(false, std::sync::atomic::Ordering::SeqCst);
             let message = self.message.expect("checked receipt");
-            if !matches!(
-                self.shared
-                    .telegram
-                    .delete_activity_anchor(self.key.chat_id, message, &self.cancel)
-                    .await,
-                Ok(true)
-            ) {
-                // No replacement after uncertain deletion; avoid duplicate anchors.
-                self.disabled = true;
-                return;
+            match self
+                .shared
+                .telegram
+                .delete_activity_anchor(self.key.chat_id, message, &self.cancel)
+                .await
+            {
+                Ok(true) => {}
+                Err(ActivityOutboundError::NotDispatched(_)) => {
+                    // No HTTP occurred: retain the known anchor for final cleanup.
+                    // A suspended segment may safely rearm after confirmed cleanup.
+                    return;
+                }
+                _ => {
+                    // Dispatched/false/unknown deletion still fences replacement.
+                    self.disabled = true;
+                    return;
+                }
             }
             if self.shared.config.telegram.activity_send_v1
                 && self
@@ -1138,6 +1145,64 @@ mod tests {
             .unwrap();
         handle.stop().await;
         assert_eq!(server.join().unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn undispatched_reanchor_cancel_allows_rearm_after_confirmed_final_cleanup() {
+        let (mut a, _dir, server) = fixture(vec![
+            delivered(11),
+            deleted(),
+            delivered(12),
+            delivered(13),
+            deleted(),
+        ])
+        .await;
+        a.tick().await;
+        a.anchor_at = Instant::now() - TICK;
+        let handle = ActivityHandle {
+            anchor_signal: a.anchor_signal.clone(),
+            telegram: a.shared.telegram.clone(),
+            chat_id: a.key.chat_id,
+            phase: a.phase.clone(),
+            cancel: a.anchor_signal.lifetime.clone(),
+            state: Arc::new(Mutex::new(a)),
+        };
+        handle.accepted_update();
+        let (ready, waiting) = tokio::sync::oneshot::channel();
+        let state = handle.state.clone();
+        let queued = tokio::spawn(async move {
+            let mut a = state.lock().await;
+            let _ = ready.send(());
+            a.tick().await;
+        });
+        waiting.await.unwrap();
+        handle.suspend_for_final().await;
+        queued.await.unwrap();
+        assert!(!handle.state.lock().await.disabled);
+        assert!(handle.state.lock().await.message.is_none());
+        handle
+            .state
+            .lock()
+            .await
+            .shared
+            .telegram
+            .send_message(SendMessage::html(
+                1,
+                Some(2),
+                "Confirmed intermediate final".into(),
+            ))
+            .await
+            .unwrap();
+        handle.final_published();
+        handle.accepted_update();
+        handle.state.lock().await.tick().await;
+        assert_eq!(handle.state.lock().await.message, Some(13));
+        handle.stop().await;
+        let calls = server.join().unwrap();
+        assert_eq!(calls.len(), 6);
+        assert_eq!(calls[2].1["message_id"], 11);
+        assert_eq!(calls[3].1["text"], "Confirmed intermediate final");
+        assert_eq!(calls[5].1["message_id"], 13);
     }
 
     #[tokio::test]
