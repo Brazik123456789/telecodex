@@ -144,7 +144,9 @@ pub(super) async fn process_turn(
 
     let (steer_tx, steer_rx) = mpsc::unbounded_channel();
     if queued.request.review_mode.is_none() {
+        let activity = sink.lock().await.activity.clone();
         *steer_slot.lock().expect("steer mutex poisoned") = Some(ActiveTurnSteerHandle {
+            activity,
             turn_id,
             sender: steer_tx,
         });
@@ -662,7 +664,6 @@ pub(super) fn saved_thread_is_unavailable(error: &anyhow::Error) -> bool {
 struct LiveTurnSink {
     activity: Option<super::activity::ActivityHandle>,
     activity_waiting: std::collections::HashSet<String>,
-    activity_final_started: bool,
     shared: Arc<AppShared>,
     session_key: SessionKey,
     messages: Vec<TelegramMessageRef>,
@@ -691,7 +692,6 @@ impl LiveTurnSink {
         Self {
             activity: None,
             activity_waiting: Default::default(),
-            activity_final_started: false,
             shared,
             session_key: session.key,
             messages: placeholder.into_iter().collect(),
@@ -715,7 +715,6 @@ impl LiveTurnSink {
         Self {
             activity: None,
             activity_waiting: Default::default(),
-            activity_final_started: false,
             shared,
             session_key: session.key,
             messages: Vec::new(),
@@ -754,10 +753,30 @@ impl LiveTurnSink {
     }
 
     async fn handle_event(&mut self, event: CodexEvent) -> Result<()> {
+        let final_completed = matches!(&event, CodexEvent::FinalAnswerCompleted(_));
         if matches!(&event, CodexEvent::FinalAnswerCompleted(_)) {
-            self.stop_activity().await;
+            if let Some(activity) = &self.activity {
+                activity.suspend_for_final().await;
+            }
         }
         match event {
+            CodexEvent::TurnEnded => {
+                self.stop_activity().await;
+                return Ok(());
+            }
+            CodexEvent::CommentaryPublished => {
+                if let Some(activity) = &self.activity {
+                    activity.accepted_update();
+                }
+                return Ok(());
+            }
+            CodexEvent::QualifiedWork => {
+                self.activity_phase(super::activity::Phase::Running).await;
+                if let Some(activity) = &self.activity {
+                    activity.accepted_update();
+                }
+                return Ok(());
+            }
             CodexEvent::RuntimeState(state) => {
                 use super::activity::Phase;
                 use crate::codex::RuntimeState;
@@ -771,8 +790,9 @@ impl LiveTurnSink {
                 return Ok(());
             }
             CodexEvent::FinalAnswerStarted => {
-                self.activity_final_started = true;
-                self.stop_activity().await;
+                if let Some(activity) = &self.activity {
+                    activity.begin_final();
+                }
                 return Ok(());
             }
             CodexEvent::AssistantText(ref text)
@@ -799,7 +819,9 @@ impl LiveTurnSink {
                 self.has_assistant_text = true;
                 // With unknown item phase, wait for the completed boundary rather
                 // than publishing a possible final delta above a live indicator.
-                if self.activity.is_some() && !self.activity_final_started {
+                // Activity stays visible while final deltas are composed. Publish only
+                // at the completed item boundary, after confirmed cosmetic cleanup.
+                if self.activity.is_some() {
                     return Ok(());
                 }
             }
@@ -813,6 +835,11 @@ impl LiveTurnSink {
                     anyhow::bail!("completed assistant publication was deferred by Telegram");
                 }
                 self.message_committed = true;
+                if final_completed {
+                    if let Some(activity) = &self.activity {
+                        activity.final_published();
+                    }
+                }
                 if self.activity.is_some() {
                     let _ = self.shared.store.activity_dirty(self.session_key);
                 }
@@ -2040,6 +2067,100 @@ Hi. What should we do next?"
             }
             assert_eq!(server.join().unwrap().len(), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn final_deltas_keep_marker_then_publication_cleans_and_exact_work_rearms_same_turn() {
+        let deleted = (200, serde_json::json!({"ok":true,"result":true}));
+        let (mut sink, _dir, server) = delivery_sink(
+            vec![
+                delivered(100),
+                delivered(11),
+                deleted.clone(),
+                delivered(12),
+                delivered(13),
+                deleted,
+                delivered(14),
+            ],
+            false,
+            false,
+            4096,
+        )
+        .await;
+        sink.shared
+            .telegram
+            .send_message(SendMessage::html(1, Some(2), "Persistent picker".into()))
+            .await
+            .unwrap();
+        let (activity, _task) = super::super::activity::Activity::start(
+            sink.shared.clone(),
+            sink.session_key,
+            71,
+            CancellationToken::new(),
+        )
+        .await;
+        let wait_anchor = |shared: Arc<AppShared>, id| async move {
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while shared.store.activity_messages().unwrap() != vec![(71, 1, Some(id))] {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+        };
+        wait_anchor(sink.shared.clone(), 11).await;
+        sink.activity = Some(activity.clone());
+        sink.handle_event(CodexEvent::FinalAnswerStarted)
+            .await
+            .unwrap();
+        for _ in 0..50 {
+            sink.handle_event(CodexEvent::AssistantText("Composing final".into()))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            sink.shared.store.activity_messages().unwrap(),
+            vec![(71, 1, Some(11))]
+        );
+        sink.handle_event(CodexEvent::FinalAnswerCompleted("Final one".into()))
+            .await
+            .unwrap();
+        assert!(sink.shared.store.activity_messages().unwrap().is_empty());
+        sink.handle_event(CodexEvent::QualifiedWork).await.unwrap();
+        wait_anchor(sink.shared.clone(), 13).await;
+        sink.handle_event(CodexEvent::FinalAnswerStarted)
+            .await
+            .unwrap();
+        sink.handle_event(CodexEvent::AssistantText("Composing second final".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            sink.shared.store.activity_messages().unwrap(),
+            vec![(71, 1, Some(13))]
+        );
+        sink.handle_event(CodexEvent::FinalAnswerCompleted("Final two".into()))
+            .await
+            .unwrap();
+        sink.handle_event(CodexEvent::TurnEnded).await.unwrap();
+        activity.accepted_update();
+        assert!(sink.shared.store.activity_messages().unwrap().is_empty());
+        let calls = server.join().unwrap();
+        assert_eq!(calls.len(), 8);
+        assert_eq!(calls[3].1["message_id"], 11);
+        assert_eq!(calls[4].1["text"], "Final one");
+        assert_eq!(calls[6].1["message_id"], 13);
+        assert_eq!(calls[7].1["text"], "Final two");
+        assert!(
+            !calls
+                .iter()
+                .any(|(path, body)| path.contains("/deleteMessage ") && body["message_id"] == 100)
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|(_, body)| body["text"] == "Composing final"
+                    || body["text"] == "Composing second final")
+        );
     }
 
     #[tokio::test]

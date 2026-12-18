@@ -297,3 +297,27 @@ single-flight обновление через `spawn_blocking`, не ожида�
 показывать снимок лимитов; Fast warning сохраняется независимо от кэша. Явная
 команда `/limits` сохраняет lookup при отсутствии свежего снимка. Это только
 информационный UI, не обход авторизации, quota или provider ACK.
+
+
+### Принятое уточнение: ранний перенос (#35 / BrazikAI118)
+
+Только успешный provider ACK активного steer и durable `accept_update_steer`
+будят ActivityHandle того же local turn. Trusted urgent signal coalesced, перенос
+разрешён после минимального возраста anchor 4s и ближайшего tick/wakeup, с прежним
+HTTP rate/backoff. Generic ingress dirty до auth не даёт urgent proof (18s). Confirmed scoped
+commentary publication после successful permanent flush тоже даёт urgent4s. После uncertain Delete replacement не создаётся;
+stop/final cancellation, own topic/SendV1 и waiting/paused/unknown фазы сохранены.
+49 signals до обработки объединяются в один перенос, не 49 новых markers.
+
+
+### Final item не равен завершению turn
+
+Activity-enabled mode сохраняет marker во время FinalAnswerStarted/deltas;
+final deltas буферизуются до completed item. Перед публикацией completed final
+выполняется bounded cleanup текущего anchor. Это suspend segment, а не
+permanent stop всего turn: последующая exact-scoped reasoning/command/commentary/
+final composition/active-status либо accepted owner ACK разрешает controlled
+rearm с новым IO token и own Send receipt того же local turn. Продолжение во
+время publication ждёт границы confirmed final publication. Waiting truth
+сохраняется. Terminal/cancel latch необратим, stale/missing/foreign scope и
+unknown cleanup не разрешают rearm. Activity-disabled streaming сохранён.

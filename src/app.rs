@@ -108,6 +108,7 @@ struct SessionWorkerHandle {
 
 #[derive(Clone)]
 struct ActiveTurnSteerHandle {
+    activity: Option<activity::ActivityHandle>,
     turn_id: i64,
     sender: mpsc::UnboundedSender<CodexSteerRequest>,
 }
@@ -1928,6 +1929,9 @@ impl App {
             Ok(Ok(Ok(()))) => {
                 if let Some(id) = update_id {
                     self.shared.store.accept_update_steer(id)?;
+                    if let Some(activity) = &active.activity {
+                        activity.accepted_update();
+                    }
                 }
                 if let Err(error) = self.shared.store.audit(
                     Some(from_user_id),
