@@ -352,7 +352,7 @@ impl Activity {
                 .await
             {
                 Ok(true) => {}
-                Err(ActivityOutboundError::NotDispatched(_)) => {
+                Err(ActivityOutboundError::Deferred(_)) => {
                     // No HTTP occurred: retain the known anchor for final cleanup.
                     // A suspended segment may safely rearm after confirmed cleanup.
                     return;
@@ -522,16 +522,39 @@ impl Activity {
                     self.disabled = true;
                 }
             }
+            Err(ActivityOutboundError::Deferred(reason)) => {
+                tracing::debug!("activity deferred before HTTP: {reason:?}");
+                // A successfully issued intent must be durably retired before retry.
+                self.defer_undispatched(send_proof.as_ref());
+            }
             Err(ActivityOutboundError::NotDispatched(error)) => {
                 tracing::debug!("activity not dispatched: {error:#}");
-                if let Some(proof) = &send_proof {
-                    let _ = self.shared.store.activity_send_outcome(proof, "aborted");
-                } else if self.message.is_none() && !config.activity_send_v1 {
-                    let _ = self.shared.store.activity_clear(self.turn_id);
-                }
+                let _ = self.retire_undispatched(send_proof.as_ref());
                 self.disabled = true;
             }
         }
+    }
+
+    fn defer_undispatched(&mut self, proof: Option<&crate::activity_send::ActivitySendProof>) {
+        if self.retire_undispatched(proof).is_err() {
+            self.disabled = true;
+            return;
+        }
+        // One bounded queue wait per attempt, paced even on urgent wakeups.
+        // Suspended segments remain eligible only through tick's existing gates.
+        self.backoff = Some(Instant::now() + TICK);
+    }
+
+    fn retire_undispatched(
+        &self,
+        proof: Option<&crate::activity_send::ActivitySendProof>,
+    ) -> Result<()> {
+        if let Some(proof) = proof {
+            self.shared.store.activity_send_outcome(proof, "aborted")?;
+        } else if self.message.is_none() && !self.shared.config.telegram.activity_send_v1 {
+            self.shared.store.activity_clear(self.turn_id)?;
+        }
+        Ok(())
     }
 }
 
@@ -772,6 +795,166 @@ mod tests {
             .await
             .unwrap();
     }
+    #[tokio::test]
+    async fn qualified_replacement_queue_timeout_recovers_once_without_http_or_new_proof() {
+        let (mut a, _dir, server) = fixture_protocol(
+            vec![delivered(11), deleted(), delivered(12), deleted()],
+            true,
+        )
+        .await;
+        a.tick().await;
+        assert_eq!(a.message, Some(11));
+        a.anchor_signal
+            .urgent
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let shared = a.shared.clone();
+        let queued = tokio::spawn(async move {
+            a.tick().await;
+            a
+        });
+        // Observe actual successful Delete + durable retirement, then advance only
+        // the positively pre-HTTP replacement wait. No fake time around HTTP.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !shared.store.activity_messages().unwrap().is_empty() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::pause();
+        let mut a = queued.await.unwrap();
+        tokio::time::resume();
+        assert!(a.message.is_none());
+        assert!(!a.disabled);
+        assert_eq!(send_ops(&a).len(), 1); // Timeout preceded before_write.
+        assert_eq!(send_ops(&a)[0].1, "known");
+        for _ in 0..10 {
+            a.tick().await; // Urgent signals cannot bypass the retry pace.
+        }
+        assert!(a.message.is_none());
+        a.backoff = None; // Simulate the paced retry becoming eligible.
+        a.tick().await;
+        assert_eq!(a.message, Some(12));
+        assert_eq!(
+            send_ops(&a)
+                .iter()
+                .map(|op| op.1.as_str())
+                .collect::<Vec<_>>(),
+            vec!["known", "known"]
+        );
+        a.tick().await;
+        a.stop().await;
+        let calls = server.join().unwrap();
+        assert_eq!(calls.len(), 6); // capabilities + getMe + exactly two sends/two deletes.
+        assert!(calls[3].0.contains("/deleteMessage "));
+        assert_eq!(calls[3].1["message_id"], 11);
+        assert!(calls[4].0.contains("/sendMessage "));
+    }
+
+    #[tokio::test]
+    async fn replacement_cancel_before_http_can_resume_only_after_final_gates() {
+        let cancellation = Arc::new(StdMutex::new(None::<CancellationToken>));
+        let during_delete = cancellation.clone();
+        let (mut a, _dir, server) = fixture_before_reply(
+            vec![delivered(11), deleted(), delivered(12), deleted()],
+            true,
+            move |index| {
+                if index == 3 {
+                    during_delete.lock().unwrap().as_ref().unwrap().cancel();
+                }
+            },
+        )
+        .await;
+        *cancellation.lock().unwrap() = Some(a.cancel.clone());
+        a.tick().await;
+        a.anchor_signal
+            .urgent
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        a.tick().await;
+        assert!(a.message.is_none());
+        assert!(!a.disabled);
+        assert_eq!(send_ops(&a).len(), 1);
+        let handle = ActivityHandle {
+            anchor_signal: a.anchor_signal.clone(),
+            telegram: a.shared.telegram.clone(),
+            chat_id: a.key.chat_id,
+            phase: a.phase.clone(),
+            cancel: a.anchor_signal.lifetime.clone(),
+            state: Arc::new(Mutex::new(a)),
+        };
+        handle.suspend_for_final().await;
+        assert!(!handle.anchor_signal.status.lock().unwrap().fenced);
+        handle.accepted_update();
+        handle.state.lock().await.backoff = None;
+        handle.state.lock().await.tick().await;
+        assert!(handle.state.lock().await.message.is_none()); // final not yet confirmed
+        handle.final_published();
+        handle.state.lock().await.tick().await;
+        assert_eq!(handle.state.lock().await.message, Some(12));
+        handle.stop().await;
+        handle.accepted_update();
+        handle.final_published();
+        handle.state.lock().await.backoff = None;
+        handle.state.lock().await.tick().await; // terminal never resurrects
+        assert_eq!(server.join().unwrap().len(), 6);
+    }
+
+    #[tokio::test]
+    async fn deferred_issued_proof_requires_durable_abort_and_terminal_or_fenced_never_rearms() {
+        for abort_failure in [false, true] {
+            let (mut a, _dir, server) = fixture_protocol(vec![], true).await;
+            let proof = a
+                .shared
+                .store
+                .begin_activity_send(a.turn_id, a.key, &"a".repeat(64))
+                .unwrap();
+            if abort_failure {
+                let db = rusqlite::Connection::open(&a.shared.config.db_path).unwrap();
+                db.execute_batch("CREATE TRIGGER fixture_abort_failure BEFORE UPDATE OF state ON activity_send_ops WHEN NEW.state='aborted' BEGIN SELECT RAISE(ABORT,'synthetic abort error'); END;").unwrap();
+            }
+            a.defer_undispatched(Some(&proof));
+            assert_eq!(a.disabled, abort_failure);
+            assert_eq!(
+                send_ops(&a)[0].1,
+                if abort_failure { "sending" } else { "aborted" }
+            );
+            assert_eq!(
+                a.shared.store.activity_messages().unwrap().is_empty(),
+                !abort_failure
+            );
+            a.backoff = None;
+            if abort_failure {
+                a.tick().await; // Failed durable abort holds even if retry time passes.
+            } else {
+                a.anchor_signal.status.lock().unwrap().fenced = true;
+                a.tick().await;
+                a.anchor_signal.status.lock().unwrap().fenced = false;
+                a.anchor_signal.lifetime.cancel();
+                a.tick().await;
+                a.anchor_signal.status.lock().unwrap().terminal = true;
+                a.tick().await;
+            }
+            assert_eq!(send_ops(&a).len(), 1);
+            assert_eq!(server.join().unwrap().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn before_write_storage_failure_is_fatal_without_http_or_retry() {
+        let (mut a, _dir, server) = fixture_protocol(vec![], true).await;
+        let db = rusqlite::Connection::open(&a.shared.config.db_path).unwrap();
+        db.execute_batch("CREATE TRIGGER fixture_intent_failure BEFORE INSERT ON activity_send_ops BEGIN SELECT RAISE(ABORT,'synthetic intent error'); END;").unwrap();
+        a.tick().await;
+        assert!(a.disabled);
+        assert!(send_ops(&a).is_empty());
+        db.execute_batch("DROP TRIGGER fixture_intent_failure;")
+            .unwrap();
+        a.backoff = None;
+        a.tick().await;
+        assert!(send_ops(&a).is_empty());
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
+
     #[tokio::test]
     async fn activity_receipt_commit_failure_preserves_legacy_cleanup_and_fences_qualified_id() {
         for qualified in [false, true] {

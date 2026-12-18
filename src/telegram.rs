@@ -39,10 +39,18 @@ const ACTIVITY_QUEUE_DEADLINE: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub(crate) enum ActivityOutboundError {
-    /// No HTTP future was started, including a failed durable before-write callback.
+    /// Positively pre-HTTP local wait/cancellation; any issued proof still needs aborting.
+    Deferred(ActivityDeferral),
+    /// Fatal pre-HTTP prepare/protocol/storage failure; never automatically retry.
     NotDispatched(anyhow::Error),
     /// An HTTP write was attempted: unknown unless an explicit rejection proves otherwise.
     Dispatched(anyhow::Error),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActivityDeferral {
+    QueueTimeout,
+    Cancelled,
 }
 
 #[derive(Clone, Copy)]
@@ -704,21 +712,17 @@ impl TelegramClient {
         // Waiting for our existing local limiter is positively before any HTTP write.
         tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Err(ActivityOutboundError::NotDispatched(anyhow::anyhow!("activity cancelled before dispatch"))),
+            _ = cancel.cancelled() => return Err(ActivityOutboundError::Deferred(ActivityDeferral::Cancelled)),
             ready = tokio::time::timeout(budget.queue, self.outbound.wait(chat_id)) => {
-                if ready.is_err() { return Err(ActivityOutboundError::NotDispatched(anyhow::anyhow!("activity local queue deadline exceeded"))); }
+                if ready.is_err() { return Err(ActivityOutboundError::Deferred(ActivityDeferral::QueueTimeout)); }
             }
         }
         if cancel.is_cancelled() {
-            return Err(ActivityOutboundError::NotDispatched(anyhow::anyhow!(
-                "activity cancelled before dispatch"
-            )));
+            return Err(ActivityOutboundError::Deferred(ActivityDeferral::Cancelled));
         }
         before_write(&mut payload).map_err(ActivityOutboundError::NotDispatched)?;
         if cancel.is_cancelled() {
-            return Err(ActivityOutboundError::NotDispatched(anyhow::anyhow!(
-                "activity cancelled before HTTP"
-            )));
+            return Err(ActivityOutboundError::Deferred(ActivityDeferral::Cancelled));
         }
         // Do not cancel or replay a request after this boundary. Receipt/transport errors are uncertain.
         let result = match tokio::time::timeout(
@@ -2321,10 +2325,14 @@ mod activity_outbound_tests {
                     },
                 )
                 .await;
-            assert!(matches!(
-                result,
-                Err(ActivityOutboundError::NotDispatched(_))
-            ));
+            let expected = if cancelled {
+                ActivityDeferral::Cancelled
+            } else {
+                ActivityDeferral::QueueTimeout
+            };
+            assert!(
+                matches!(result, Err(ActivityOutboundError::Deferred(reason)) if reason == expected)
+            );
         }
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0);
         let result: std::result::Result<Message, _> = client
@@ -2338,7 +2346,62 @@ mod activity_outbound_tests {
             result,
             Err(ActivityOutboundError::NotDispatched(_))
         ));
+        let after_callback_cancel = CancellationToken::new();
+        let result = client
+            .send_activity_message(
+                SendMessage::html(-11, Some(7), "cancel after successful intent".into()),
+                &after_callback_cancel,
+                |_| {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    after_callback_cancel.cancel();
+                    Ok(())
+                },
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(ActivityOutboundError::Deferred(ActivityDeferral::Cancelled))
+        ));
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn activity_started_http_timeout_stays_dispatched_without_replay() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        let (seen, started) = tokio::sync::oneshot::channel();
+        let release = CancellationToken::new();
+        let hold = release.clone();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.read_exact(&mut [0u8; 1]).await.unwrap();
+            seen.send(()).unwrap();
+            hold.cancelled().await; // No response: receipt outcome is unknown.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(10), listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        let client = TelegramClient::new("synthetic".into(), api);
+        let request = tokio::spawn(async move {
+            client
+                .send_activity_message(
+                    SendMessage::html(-11, Some(7), "started HTTP".into()),
+                    &CancellationToken::new(),
+                    |_| Ok(()),
+                )
+                .await
+        });
+        started.await.unwrap();
+        tokio::time::pause();
+        let result = request.await.unwrap();
+        tokio::time::resume();
+        assert!(matches!(result, Err(ActivityOutboundError::Dispatched(_))));
+        release.cancel();
+        server.await.unwrap();
     }
 
     #[tokio::test]
