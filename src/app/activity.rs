@@ -79,6 +79,17 @@ impl ActivityHandle {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         self.anchor_signal.wake.notify_one();
     }
+    // Private work authorizes continuation only; it is not a visible publication.
+    pub(super) fn qualified_work(&self) {
+        let mut status = self.anchor_signal.status.lock().unwrap();
+        if status.terminal || status.fenced || self.anchor_signal.lifetime.is_cancelled() {
+            return;
+        }
+        if status.suspended || status.final_streaming {
+            status.continuation = true;
+            self.anchor_signal.wake.notify_one();
+        }
+    }
     // A confirmed UI publication only moves an existing live marker. It grants no continuation.
     pub(super) fn published_ui(&self) {
         let status = self.anchor_signal.status.lock().unwrap();
@@ -321,8 +332,7 @@ impl Activity {
             && ((self
                 .anchor_signal
                 .urgent
-                .load(std::sync::atomic::Ordering::SeqCst)
-                && self.anchor_at.elapsed() >= TICK)
+                .load(std::sync::atomic::Ordering::SeqCst))
                 || (self.anchor_at.elapsed() >= REANCHOR
                     && self
                         .shared
@@ -372,6 +382,7 @@ impl Activity {
             return;
         }
         let phase = self.phase.clone();
+        let anchor_signal = self.anchor_signal.clone();
         let config = &self.shared.config.telegram;
         let mut sent_text = None;
         let mut send_proof = None;
@@ -405,6 +416,11 @@ impl Activity {
                     .telegram
                     .send_qualified_activity_message(request, &self.cancel, |request| {
                         prepare_text(&mut request.text)?;
+                        // This new anchor follows all publications known before HTTP.
+                        // A genuinely later publication sets the flag again.
+                        anchor_signal
+                            .urgent
+                            .store(false, std::sync::atomic::Ordering::SeqCst);
                         let proof = shared.store.begin_activity_send(
                             turn_id,
                             key,
@@ -419,6 +435,9 @@ impl Activity {
                     .telegram
                     .send_activity_message(request, &self.cancel, |request| {
                         prepare_text(&mut request.text)?;
+                        anchor_signal
+                            .urgent
+                            .store(false, std::sync::atomic::Ordering::SeqCst);
                         shared.store.activity_intent(turn_id, key)
                     })
                     .await
@@ -1044,6 +1063,15 @@ mod tests {
             cancel: a.cancel.clone(),
             state: Arc::new(Mutex::new(a)),
         };
+        {
+            let mut a = handle.state.lock().await;
+            a.anchor_at = Instant::now();
+            for _ in 0..49 {
+                handle.qualified_work();
+            }
+            a.tick().await;
+            assert_eq!(a.message, Some(11));
+        }
         for _ in 0..49 {
             handle.published_ui();
         }
@@ -1052,6 +1080,14 @@ mod tests {
             a.tick().await;
             assert_eq!(a.message, Some(12));
             assert!(a.anchor_at.elapsed() < REANCHOR);
+            assert!(
+                !a.anchor_signal
+                    .urgent
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            );
+            for _ in 0..49 {
+                handle.qualified_work();
+            }
             for _ in 0..49 {
                 a.tick().await;
             }
@@ -1104,7 +1140,7 @@ mod tests {
         handle.phase(Phase::Waiting); // Pending questions remain honest across rearm.
         handle.state.lock().await.tick().await;
         assert_eq!(handle.state.lock().await.message, Some(13));
-        handle.accepted_update(); // Coalesced; no duplicate immediate marker.
+        handle.qualified_work(); // Invisible progress cannot bounce the newly created marker.
         handle.state.lock().await.tick().await;
         handle.suspend_for_final().await;
         handle

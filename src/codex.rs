@@ -40,6 +40,8 @@ pub struct CodexRunner {
     exact_existing_resume: bool,
 }
 pub struct RunSummary {
+    /// UI-only evidence from an explicit matched terminal status; never dispatch authority.
+    pub terminal_completed: bool,
     pub codex_thread_id: Option<String>,
     pub assistant_text: String,
     pub stderr_text: String,
@@ -587,6 +589,7 @@ where
         bail!("Native mode requires the resolved thread model; this turn was not submitted");
     }
     let mut summary = RunSummary {
+        terminal_completed: false,
         codex_thread_id: Some(thread_id.clone()),
         assistant_text: String::new(),
         stderr_text: String::new(),
@@ -963,6 +966,14 @@ where
         }
         "turn/completed" => {
             if let Some(turn) = params.get("turn") {
+                summary.terminal_completed = turn.get("status").and_then(Value::as_str)
+                    == Some("completed")
+                    && summary.codex_thread_id.as_deref().is_some_and(|thread| {
+                        params.get("threadId").and_then(Value::as_str) == Some(thread)
+                    })
+                    && active_turn_id.as_deref().is_some_and(|active| {
+                        turn.get("id").and_then(Value::as_str) == Some(active)
+                    });
                 let status = turn
                     .get("status")
                     .and_then(Value::as_str)
@@ -1182,6 +1193,7 @@ where
     });
     let mut stdout_lines = BufReader::new(stdout).lines();
     let mut summary = RunSummary {
+        terminal_completed: false,
         codex_thread_id: None,
         assistant_text: String::new(),
         stderr_text: String::new(),
@@ -2626,6 +2638,7 @@ while True:
     #[tokio::test]
     async fn completes_turn_when_legacy_thread_goes_idle_after_agent_message() {
         let mut summary = RunSummary {
+            terminal_completed: false,
             codex_thread_id: None,
             assistant_text: String::new(),
             stderr_text: String::new(),
@@ -2683,6 +2696,7 @@ while True:
     #[tokio::test]
     async fn ignores_idle_without_completed_agent_message() {
         let mut summary = RunSummary {
+            terminal_completed: false,
             codex_thread_id: None,
             assistant_text: String::new(),
             stderr_text: String::new(),
@@ -2717,6 +2731,7 @@ while True:
     #[tokio::test]
     async fn final_answer_is_published_without_closing_the_native_turn() {
         let mut summary = RunSummary {
+            terminal_completed: false,
             codex_thread_id: None,
             assistant_text: String::new(),
             stderr_text: String::new(),
@@ -2756,6 +2771,7 @@ while True:
     #[tokio::test]
     async fn commentary_is_committed_separately_and_next_message_deltas_start_empty() {
         let mut summary = RunSummary {
+            terminal_completed: false,
             codex_thread_id: None,
             assistant_text: String::new(),
             stderr_text: String::new(),
@@ -2814,6 +2830,7 @@ while True:
     #[tokio::test]
     async fn commentary_agent_message_does_not_complete_turn() {
         let mut summary = RunSummary {
+            terminal_completed: false,
             codex_thread_id: None,
             assistant_text: String::new(),
             stderr_text: String::new(),
@@ -2851,6 +2868,7 @@ while True:
     #[tokio::test]
     async fn structured_runtime_status_and_final_start_reach_presentation() {
         let mut summary = RunSummary {
+            terminal_completed: false,
             codex_thread_id: None,
             assistant_text: String::new(),
             stderr_text: String::new(),
@@ -2917,8 +2935,49 @@ while True:
         assert!(!completed); // Cosmetic phase changes never close the native turn.
     }
     #[tokio::test]
+    async fn completion_ui_evidence_requires_explicit_current_terminal_completed() {
+        for (thread, turn, status, expected) in [
+            (Some("thread"), Some("turn"), Some("completed"), true),
+            (Some("foreign"), Some("turn"), Some("completed"), false),
+            (Some("thread"), Some("old"), Some("completed"), false),
+            (None, Some("turn"), Some("completed"), false),
+            (Some("thread"), None, Some("completed"), false),
+            (Some("thread"), Some("turn"), None, false),
+            (Some("thread"), Some("turn"), Some("failed"), false),
+            (Some("thread"), Some("turn"), Some("interrupted"), false),
+            (Some("thread"), Some("turn"), Some("unknown"), false),
+        ] {
+            let mut summary = RunSummary {
+                terminal_completed: false,
+                codex_thread_id: Some("thread".into()),
+                assistant_text: String::new(),
+                stderr_text: String::new(),
+            };
+            let mut active = Some("turn".into());
+            let mut error = None;
+            let mut completed = false;
+            let mut answer = false;
+            let params = json!({"threadId":thread,"turn":{"id":turn,"status":status}});
+            handle_notification(
+                "turn/completed",
+                &params,
+                &mut summary,
+                &mut active,
+                &mut error,
+                &mut completed,
+                &mut answer,
+                &mut |_| async { Ok(CodexEventOutcome::None) },
+            )
+            .await
+            .unwrap();
+            assert_eq!(summary.terminal_completed, expected, "{params}");
+        }
+    }
+
+    #[tokio::test]
     async fn continuation_work_requires_explicit_same_thread_and_active_turn_scope() {
         let mut summary = RunSummary {
+            terminal_completed: false,
             codex_thread_id: Some("thread".into()),
             assistant_text: String::new(),
             stderr_text: String::new(),
