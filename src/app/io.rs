@@ -369,8 +369,10 @@ impl App {
     pub(super) async fn latest_limits_snapshot(&self) -> Result<Option<LimitsSnapshot>> {
         let mut cache = self.shared.limits_cache.lock().await;
         if let Some(cached) = cache.as_ref() {
-            if cached.fetched_at.elapsed() < Duration::from_secs(60) {
-                return Ok(Some(cached.snapshot.clone()));
+            if cached.fetched_at.elapsed() < Duration::from_secs(60)
+                && let Some(snapshot) = &cached.snapshot
+            {
+                return Ok(Some(snapshot.clone()));
             }
         }
 
@@ -379,7 +381,7 @@ impl App {
         if let Some(snapshot) = snapshot.clone() {
             *cache = Some(CachedLimitsSnapshot {
                 fetched_at: Instant::now(),
-                snapshot,
+                snapshot: Some(snapshot),
             });
         }
         Ok(snapshot)

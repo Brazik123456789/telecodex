@@ -286,3 +286,14 @@ Qualified initial/reanchor activity Send has a separate opt-in private protocol:
 independently of current UI pointers. Paired BrazikAI cosmetic-ledger integration
 and final delivery qualification remain a separate gate; generic UNKNOWN is not
 relaxed by this native capability.
+
+
+### Необязательные лимиты вне пути запуска (#31 / BrazikAI114)
+
+Turn использует только свежий (60s) кэш снимка лимитов; при cache miss запускает
+single-flight обновление через `spawn_blocking`, не ожидая сканирования истории
+перед native/provider start. Отсутствие снимка или ошибка тоже кэшируются на 60s
+для фонового UI, без retry storm. Поэтому первый turn после cache miss может не
+показывать снимок лимитов; Fast warning сохраняется независимо от кэша. Явная
+команда `/limits` сохраняет lookup при отсутствии свежего снимка. Это только
+информационный UI, не обход авторизации, quota или provider ACK.

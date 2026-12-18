@@ -57,14 +57,10 @@ pub(super) async fn process_turn(
             cancel.clone(),
         ))
     };
-    let limits_inline = latest_limits_snapshot_from_shared(&shared)
-        .await
-        .map_err(|error| {
-            tracing::warn!("failed to read latest limits snapshot: {error:#}");
-            error
-        })
-        .ok()
-        .and_then(|snapshot| snapshot.and_then(|snapshot| format_limits_inline(&snapshot)));
+    let limits_inline = cached_limits_for_turn(&shared, || {
+        find_latest_limits_snapshot(&default_codex_home())
+    })
+    .and_then(|snapshot| format_limits_inline(&snapshot));
     let turn_banner = turn_start_banner(limits_inline, &session);
     let thinking_text = "⏳";
     let placeholder_text = render_placeholder_html(thinking_text, turn_banner.as_deref());
@@ -1477,24 +1473,45 @@ fn spawn_chat_action_task(
     })
 }
 
-async fn latest_limits_snapshot_from_shared(
+// Optional UI metadata must never hold native start behind filesystem scans or a
+// cache refresh. /limits retains its explicit lookup; a turn only uses fresh cache.
+fn cached_limits_for_turn(
     shared: &Arc<AppShared>,
-) -> Result<Option<LimitsSnapshot>> {
-    let mut cache = shared.limits_cache.lock().await;
-    if let Some(cached) = cache.as_ref() {
-        if cached.fetched_at.elapsed() < Duration::from_secs(60) {
-            return Ok(Some(cached.snapshot.clone()));
-        }
+    read: impl FnOnce() -> Result<Option<LimitsSnapshot>> + Send + 'static,
+) -> Option<LimitsSnapshot> {
+    let cache = shared.limits_cache.try_lock().ok()?;
+    if let Some(cached) = cache.as_ref()
+        && cached.fetched_at.elapsed() < Duration::from_secs(60)
+    {
+        return cached.snapshot.clone();
     }
-
-    let snapshot = find_latest_limits_snapshot(&default_codex_home())?;
-    if let Some(snapshot) = snapshot.clone() {
+    drop(cache);
+    let shared = shared.clone();
+    tokio::spawn(async move {
+        // Single flight: do not queue readers behind an existing refresh or /limits.
+        let Ok(mut cache) = shared.limits_cache.try_lock() else {
+            return;
+        };
+        if cache
+            .as_ref()
+            .is_some_and(|cached| cached.fetched_at.elapsed() < Duration::from_secs(60))
+        {
+            return;
+        }
+        let snapshot = match tokio::task::spawn_blocking(read).await {
+            Ok(Ok(snapshot)) => snapshot,
+            result => {
+                tracing::warn!("failed to refresh optional limits snapshot: {result:?}");
+                None
+            }
+        };
+        // Also cache absence/error for one TTL to prevent a refresh storm.
         *cache = Some(CachedLimitsSnapshot {
             fetched_at: Instant::now(),
             snapshot,
         });
-    }
-    Ok(snapshot)
+    });
+    None
 }
 
 pub(super) fn resolve_session_codex_binding_from_history(
@@ -1965,6 +1982,66 @@ Hi. What should we do next?"
 
         assert_eq!(banner, "Limits: ok");
     }
+    #[tokio::test]
+    async fn optional_limits_refresh_is_nonblocking_single_flight_and_caches_absence_or_error() {
+        for outcome in ["snapshot", "absent", "error"] {
+            let (sink, _dir, server) = delivery_sink(vec![], false, false, 4096).await;
+            let shared = sink.shared.clone();
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let reads = calls.clone();
+            let (started, waiting) = tokio::sync::oneshot::channel();
+            let (release, gate) = std::sync::mpsc::channel();
+            assert!(
+                cached_limits_for_turn(&shared, move || {
+                    reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    started.send(()).unwrap();
+                    gate.recv_timeout(Duration::from_secs(3)).unwrap();
+                    match outcome {
+                        "snapshot" => Ok(Some(
+                            serde_json::from_str::<LimitsSnapshot>(
+                                r#"{"secondary":{"used_percent":25,"window_minutes":10080}}"#,
+                            )
+                            .unwrap(),
+                        )),
+                        "absent" => Ok(None),
+                        _ => anyhow::bail!("synthetic metadata read failure"),
+                    }
+                })
+                .is_none()
+            );
+            waiting.await.unwrap();
+            // Represents the next turn reaching the provider path while IO is held.
+            assert!(cached_limits_for_turn(&shared, || panic!("duplicate refresh")).is_none());
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+            let fast = session_with_service_tier(Some("fast"));
+            assert!(
+                turn_start_banner(None, &fast)
+                    .unwrap()
+                    .contains("/fast off")
+            );
+            release.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Ok(cache) = shared.limits_cache.try_lock()
+                        && cache.is_some()
+                    {
+                        break;
+                    }
+                    sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let snapshot =
+                cached_limits_for_turn(&shared, || panic!("fresh/negative cache ignored"));
+            assert_eq!(snapshot.is_some(), outcome == "snapshot");
+            if let Some(snapshot) = snapshot {
+                assert!(format_limits_inline(&snapshot).is_some());
+            }
+            assert_eq!(server.join().unwrap().len(), 1);
+        }
+    }
+
     #[tokio::test]
     async fn activity_cleanup_failure_does_not_suppress_final_publication() {
         let failed = (
