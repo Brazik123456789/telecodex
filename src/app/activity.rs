@@ -373,7 +373,10 @@ impl Activity {
     }
 }
 
-fn text(config: &crate::config::TelegramConfig, phase: Phase, frame: usize) -> String {
+fn text(config: &crate::config::TelegramConfig, phase: Phase, _frame: usize) -> String {
+    if phase == Phase::Running {
+        return "💬".to_string();
+    }
     let provider = match config.activity_provider {
         ActivityProvider::Codex => "Codex",
         ActivityProvider::Chatgpt => "ChatGPT",
@@ -386,7 +389,7 @@ fn text(config: &crate::config::TelegramConfig, phase: Phase, frame: usize) -> S
     let status = match phase {
         Phase::Preparing => "подготовка материалов".to_string(),
         Phase::Voice => "обработка аудио".to_string(),
-        Phase::Running => format!("работаю{}", ".".repeat(frame % 3 + 1)),
+        Phase::Running => unreachable!("running has a provider-independent glyph"),
         Phase::Waiting => "жду вашего ответа / разрешения".to_string(),
         Phase::Paused => "выполнение приостановлено".to_string(),
         Phase::Unknown => "состояние выполнения неизвестно · /status".to_string(),
@@ -431,22 +434,42 @@ pub(super) async fn recover(store: &Store, telegram: &TelegramClient) -> Result<
 mod tests {
     use super::*;
     #[test]
-    fn running_frames_and_static_wait_are_honest_and_bounded() {
-        let config =
+    fn running_glyph_and_other_phases_are_honest_and_bounded() {
+        let mut config =
             toml::from_str::<crate::config::TelegramConfig>("bot_token='synthetic'").unwrap();
         assert!(!config.activity_indicator);
-        let frames: Vec<_> = (0..3).map(|i| text(&config, Phase::Running, i)).collect();
-        assert_ne!(frames[0], frames[1]);
-        assert!(
-            frames
-                .iter()
-                .all(|s| s.contains("Codex · этот хост") && !s.contains("Cloud"))
-        );
-        assert_eq!(
-            text(&config, Phase::Waiting, 0),
-            text(&config, Phase::Waiting, 2)
-        );
-        assert!(!text(&config, Phase::Preparing, 0).contains("работаю"));
+        for provider in [
+            ActivityProvider::Codex,
+            ActivityProvider::Chatgpt,
+            ActivityProvider::Claude,
+        ] {
+            for host in [ActivityHost::Local, ActivityHost::Server] {
+                config.activity_provider = provider;
+                config.activity_host = host;
+                for frame in [0, 1, 2, 3, usize::MAX] {
+                    assert_eq!(text(&config, Phase::Running, frame), "💬");
+                }
+                let other: Vec<_> = [
+                    Phase::Preparing,
+                    Phase::Voice,
+                    Phase::Waiting,
+                    Phase::Paused,
+                    Phase::Unknown,
+                    Phase::Stopped,
+                ]
+                .into_iter()
+                .map(|phase| {
+                    let label = text(&config, phase, 0);
+                    assert_eq!(label, text(&config, phase, 2));
+                    assert_ne!(label, "💬");
+                    assert!(!label.contains("работаю"));
+                    label
+                })
+                .collect();
+                let distinct: std::collections::HashSet<_> = other.iter().collect();
+                assert_eq!(distinct.len(), other.len());
+            }
+        }
         assert!(TICK >= Duration::from_secs(4));
         assert!(REANCHOR >= TICK * 3);
     }
@@ -608,9 +631,11 @@ mod tests {
             true,
         )
         .await;
-        a.phase(Phase::Preparing);
         a.tick().await;
         assert_eq!(send_ops(&a)[0].1, "known");
+        for _ in 0..6 {
+            a.tick().await; // Unchanged Running glyph must not dispatch edits.
+        }
         a.phase(Phase::Waiting);
         a.tick().await;
         a.stop().await;
@@ -618,7 +643,9 @@ mod tests {
         assert_eq!(send_ops(&a)[0].2, Some(11));
         final_message(&a).await;
         let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 6); // Capability, send, waiting edit, cleanup, final.
         let body = &requests[2].1;
+        assert_eq!(body["text"], "💬");
         let proof = &body["brazikai_activity"];
         assert_eq!(proof["schema"], 1);
         assert_eq!(proof["turn_id"], a.turn_id);
@@ -742,14 +769,15 @@ mod tests {
 
     #[tokio::test]
     async fn silent_running_ticks_waiting_is_static_and_cleanup_is_durable() {
-        let (mut a, _dir, server) =
-            fixture(vec![delivered(11), delivered(11), delivered(11), deleted()]).await;
+        let (mut a, _dir, server) = fixture(vec![delivered(11), delivered(11), deleted()]).await;
         a.tick().await;
         assert_eq!(
             a.shared.store.activity_messages().unwrap(),
             vec![(71, 1, Some(11))]
         );
-        a.tick().await;
+        for _ in 0..6 {
+            a.tick().await;
+        }
         a.phase(Phase::Waiting);
         a.tick().await;
         a.tick().await;
@@ -769,28 +797,16 @@ mod tests {
                     .next()
                     .unwrap())
                 .collect::<Vec<_>>(),
-            vec![
-                "getMe",
-                "sendMessage",
-                "editMessageText",
-                "editMessageText",
-                "deleteMessage"
-            ]
+            vec!["getMe", "sendMessage", "editMessageText", "deleteMessage"]
         );
-        assert_ne!(calls[1].1["text"], calls[2].1["text"]);
-        assert!(calls[3].1["text"].as_str().unwrap().contains("жду"));
+        assert_eq!(calls[1].1["text"], "💬");
+        assert!(calls[2].1["text"].as_str().unwrap().contains("жду"));
     }
 
     #[tokio::test]
     async fn anchor_replacement_is_debounced_and_preserves_other_topics() {
-        let (mut a, _dir, server) = fixture(vec![
-            delivered(11),
-            delivered(11),
-            deleted(),
-            delivered(12),
-            deleted(),
-        ])
-        .await;
+        let (mut a, _dir, server) =
+            fixture(vec![delivered(11), deleted(), delivered(12), deleted()]).await;
         a.tick().await;
         a.shared
             .store
@@ -816,8 +832,10 @@ mod tests {
             vec![(72, 1, Some(99))]
         );
         let calls = server.join().unwrap();
-        assert!(calls[3].0.contains("/deleteMessage "));
-        assert_eq!(calls[4].1["message_thread_id"], 2);
+        assert_eq!(calls.len(), 5);
+        assert!(calls[2].0.contains("/deleteMessage "));
+        assert_eq!(calls[3].1["message_thread_id"], 2);
+        assert_eq!(calls[3].1["text"], "💬");
     }
 
     #[tokio::test]
