@@ -4,7 +4,7 @@ use crate::config::{ActivityHost, ActivityProvider};
 use crate::telegram::{ActivityCleanupLease, ActivityOutboundError};
 
 // Fixed trusted HTML for the qualified bot, never derived from user input.
-const RUNNING_HTML: &str = r#"<tg-emoji emoji-id="5240044552785515211">💬</tg-emoji>"#;
+const WORKING_HTML: &str = r#"<tg-emoji emoji-id="5240044552785515211">💬</tg-emoji>"#;
 
 const TICK: Duration = Duration::from_secs(4);
 const REANCHOR: Duration = Duration::from_secs(18);
@@ -98,10 +98,11 @@ impl Activity {
             backoff: None,
             disabled: false,
         }));
-        activity.lock().await.tick().await;
         let task_cancel = cancel.clone();
         let state = activity.clone();
         tokio::spawn(async move {
+            // Cosmetic HTTP must not delay native/provider preparation or start.
+            state.lock().await.tick().await;
             loop {
                 tokio::select! {
                     _ = task_cancel.cancelled() => break,
@@ -377,8 +378,8 @@ impl Activity {
 }
 
 fn text(config: &crate::config::TelegramConfig, phase: Phase, _frame: usize) -> String {
-    if phase == Phase::Running {
-        return RUNNING_HTML.to_string();
+    if matches!(phase, Phase::Preparing | Phase::Running) {
+        return WORKING_HTML.to_string();
     }
     let provider = match config.activity_provider {
         ActivityProvider::Codex => "Codex",
@@ -390,9 +391,10 @@ fn text(config: &crate::config::TelegramConfig, phase: Phase, _frame: usize) -> 
         ActivityHost::Server => "сервер",
     };
     let status = match phase {
-        Phase::Preparing => "подготовка материалов".to_string(),
         Phase::Voice => "обработка аудио".to_string(),
-        Phase::Running => unreachable!("running has provider-independent trusted HTML"),
+        Phase::Preparing | Phase::Running => {
+            unreachable!("working phases have provider-independent trusted HTML")
+        }
         Phase::Waiting => "жду вашего ответа / разрешения".to_string(),
         Phase::Paused => "выполнение приостановлено".to_string(),
         Phase::Unknown => "состояние выполнения неизвестно · /status".to_string(),
@@ -437,7 +439,7 @@ pub(super) async fn recover(store: &Store, telegram: &TelegramClient) -> Result<
 mod tests {
     use super::*;
     #[test]
-    fn running_glyph_and_other_phases_are_honest_and_bounded() {
+    fn preparing_and_running_glyph_and_other_phases_are_honest_and_bounded() {
         let mut config =
             toml::from_str::<crate::config::TelegramConfig>("bot_token='synthetic'").unwrap();
         assert!(!config.activity_indicator);
@@ -450,13 +452,14 @@ mod tests {
                 config.activity_provider = provider;
                 config.activity_host = host;
                 for frame in [0, 1, 2, 3, usize::MAX] {
-                    assert_eq!(
-                        text(&config, Phase::Running, frame),
-                        r#"<tg-emoji emoji-id="5240044552785515211">💬</tg-emoji>"#
-                    );
+                    for phase in [Phase::Preparing, Phase::Running] {
+                        assert_eq!(
+                            text(&config, phase, frame),
+                            r#"<tg-emoji emoji-id="5240044552785515211">💬</tg-emoji>"#
+                        );
+                    }
                 }
                 let other: Vec<_> = [
-                    Phase::Preparing,
                     Phase::Voice,
                     Phase::Waiting,
                     Phase::Paused,
@@ -467,7 +470,7 @@ mod tests {
                 .map(|phase| {
                     let label = text(&config, phase, 0);
                     assert_eq!(label, text(&config, phase, 2));
-                    assert_ne!(label, RUNNING_HTML);
+                    assert_ne!(label, WORKING_HTML);
                     assert!(!label.contains("работаю"));
                     label
                 })
@@ -507,8 +510,19 @@ mod tests {
         fixture_protocol(replies, false).await
     }
     async fn fixture_protocol(
+        replies: Vec<(u16, serde_json::Value)>,
+        qualified: bool,
+    ) -> (
+        Activity,
+        tempfile::TempDir,
+        std::thread::JoinHandle<Vec<(String, serde_json::Value)>>,
+    ) {
+        fixture_before_reply(replies, qualified, |_| {}).await
+    }
+    async fn fixture_before_reply(
         mut replies: Vec<(u16, serde_json::Value)>,
         qualified: bool,
+        before_reply: impl FnMut(usize) + Send + 'static,
     ) -> (
         Activity,
         tempfile::TempDir,
@@ -518,7 +532,7 @@ mod tests {
         if qualified {
             replies.insert(1,(200,serde_json::json!({"ok":true,"result":{"protocol":"brazikai-activity","schema":1,"activity_send_v1":true,"native_op_proof":true,"cosmetic_ledger":true}})));
         }
-        let (api, server) = crate::telegram::tests::serve_api(replies);
+        let (api, server) = crate::telegram::tests::serve_api_before_reply(replies, before_reply);
         let dir = tempfile::tempdir().unwrap();
         let config: Config = toml::from_str(&format!("db_path='{}'\n[telegram]\nbot_token='synthetic'\napi_base='{api}'\nactivity_indicator=true\ntrusted_broker={qualified}\nactivity_send_v1={qualified}\n[codex]\ndefault_cwd='{}'\n",dir.path().join("db").display(),dir.path().display())).unwrap();
         let app = App::bootstrap(config).await.unwrap();
@@ -651,10 +665,14 @@ mod tests {
             true,
         )
         .await;
+        a.phase(Phase::Preparing);
         a.tick().await;
+        assert!(a.current_phase() == Phase::Preparing);
         assert_eq!(send_ops(&a)[0].1, "known");
+        a.phase(Phase::Running);
+        assert!(a.current_phase() == Phase::Running);
         for _ in 0..6 {
-            a.tick().await; // Unchanged Running glyph must not dispatch edits.
+            a.tick().await; // Preparing → Running must not dispatch an unchanged edit.
         }
         a.phase(Phase::Waiting);
         a.tick().await;
@@ -665,7 +683,7 @@ mod tests {
         let requests = server.join().unwrap();
         assert_eq!(requests.len(), 6); // Capability, send, waiting edit, cleanup, final.
         let body = &requests[2].1;
-        assert_eq!(body["text"], RUNNING_HTML);
+        assert_eq!(body["text"], WORKING_HTML);
         assert_eq!(body["parse_mode"], "HTML");
         let proof = &body["brazikai_activity"];
         assert_eq!(proof["schema"], 1);
@@ -821,7 +839,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["getMe", "sendMessage", "editMessageText", "deleteMessage"]
         );
-        assert_eq!(calls[1].1["text"], RUNNING_HTML);
+        assert_eq!(calls[1].1["text"], WORKING_HTML);
         assert_eq!(calls[1].1["parse_mode"], "HTML");
         assert!(calls[2].1["text"].as_str().unwrap().contains("жду"));
     }
@@ -858,7 +876,7 @@ mod tests {
         assert_eq!(calls.len(), 5);
         assert!(calls[2].0.contains("/deleteMessage "));
         assert_eq!(calls[3].1["message_thread_id"], 2);
-        assert_eq!(calls[3].1["text"], RUNNING_HTML);
+        assert_eq!(calls[3].1["text"], WORKING_HTML);
         assert_eq!(calls[3].1["parse_mode"], "HTML");
     }
 
@@ -1015,6 +1033,58 @@ mod tests {
         assert!(calls[2].0.contains("/deleteMessage "));
         assert_eq!(calls[2].1["message_id"], 11);
         assert_eq!(calls[3].1["text"], "Useful final answer");
+    }
+
+    #[tokio::test]
+    async fn slow_initial_http_does_not_block_provider_progress_and_stop_cleans_before_final() {
+        for qualified in [false, true] {
+            let (started, received) = tokio::sync::oneshot::channel();
+            let mut started = Some(started);
+            let (release, gate) = std::sync::mpsc::channel();
+            let initial_request = if qualified { 2 } else { 1 };
+            let (a, _dir, server) = fixture_before_reply(
+                vec![delivered_custom_emoji(11), deleted(), delivered(12)],
+                qualified,
+                move |index| {
+                    if index == initial_request {
+                        started.take().unwrap().send(()).unwrap();
+                        gate.recv_timeout(Duration::from_secs(3)).unwrap();
+                    }
+                },
+            )
+            .await;
+            let shared = a.shared.clone();
+            let (activity, _task) = tokio::time::timeout(
+                Duration::from_millis(100),
+                Activity::start(shared.clone(), a.key, a.turn_id, CancellationToken::new()),
+            )
+            .await
+            .expect("provider path must not wait for initial activity HTTP");
+            tokio::time::timeout(Duration::from_secs(2), received)
+                .await
+                .unwrap()
+                .unwrap();
+            // This is the handle used by the provider event sink after start returns.
+            // The first HTTP response is still withheld, with no known receipt yet.
+            activity.phase(Phase::Running);
+            assert!(*activity.phase.lock().unwrap() == Phase::Running);
+            assert!(activity.state.try_lock().is_err());
+            assert_eq!(shared.store.activity_messages().unwrap()[0].2, None);
+            let stopping = activity.clone();
+            let stop = tokio::spawn(async move { stopping.stop().await });
+            tokio::task::yield_now().await;
+            assert!(!stop.is_finished());
+            release.send(()).unwrap();
+            stop.await.unwrap();
+            assert!(shared.store.activity_messages().unwrap().is_empty());
+            final_message(&a).await;
+            let calls = server.join().unwrap();
+            assert_eq!(calls[initial_request].1["text"], WORKING_HTML);
+            assert!(calls[initial_request + 1].0.contains("/deleteMessage "));
+            assert_eq!(calls[initial_request + 1].1["message_id"], 11);
+            assert_eq!(calls.last().unwrap().1["text"], "Useful final answer");
+            assert_eq!(calls.len(), initial_request + 3);
+        }
     }
 
     #[tokio::test]

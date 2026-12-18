@@ -127,7 +127,7 @@ tokio::task_local! {
 #[derive(Clone)]
 struct CachedLimitsSnapshot {
     fetched_at: Instant,
-    snapshot: LimitsSnapshot,
+    snapshot: Option<LimitsSnapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
