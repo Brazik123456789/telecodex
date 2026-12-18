@@ -11,9 +11,14 @@ pub(super) async fn process_turn(
     steer_slot: Arc<StdMutex<Option<ActiveTurnSteerHandle>>>,
     queued: QueuedTurn,
 ) -> Result<()> {
-    let session = shared.store.ensure_session(
+    let authority_owner = shared.store.input_authority_owner(
+        queued.update_id,
         queued.request.session_key,
         queued.request.from_user_id,
+    )?;
+    let session = shared.store.ensure_session(
+        queued.request.session_key,
+        authority_owner,
         &shared.session_defaults,
     )?;
     if let Some(token) = &queued.question_origin {
@@ -39,6 +44,7 @@ pub(super) async fn process_turn(
         .record_turn_started(session.id, &queued.request)?;
     if let Some(update_id) = queued.update_id {
         shared.store.link_update_turn(update_id, turn_id)?;
+        shared.store.link_group_turn_authority(update_id, turn_id)?;
         if queued.question_origin.is_some() {
             shared.store.link_saved_question_answers(update_id)?;
         }
@@ -185,7 +191,8 @@ pub(super) async fn process_turn(
                 let sink = sink.clone();
                 let shared = shared.clone();
                 let approval_cancel = cancel.clone();
-                let requester_user_id = queued.request.from_user_id;
+                let requester_user_id = authority_owner;
+                let group_member_turn=authority_owner!=queued.request.from_user_id;
                 let session_key = session.key;
                 let question_update_id=queued.update_id;
                 let preserve_thread_binding = queued.request.review_mode.is_none();
@@ -251,6 +258,7 @@ pub(super) async fn process_turn(
                                 request,
                                 closed,
                             } => {
+                                if group_member_turn { anyhow::bail!("Групповой запрос ответа удержан: ответ должен дать владелец, поддержка member-started question ещё не квалифицирована. Участник не получает полномочий ответа."); }
                                 sink.lock().await.activity_waiting.insert(format!("{id:?}"));
                                 sink.lock().await.activity_phase(super::activity::Phase::Waiting).await;
                                 let receiver = questions::begin_dialogue(

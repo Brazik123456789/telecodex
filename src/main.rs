@@ -5,6 +5,7 @@ mod codex_history;
 mod commands;
 mod config;
 mod conversation_control;
+mod group;
 mod limits;
 mod models;
 mod question_retention;
@@ -30,6 +31,8 @@ async fn main() -> Result<()> {
             serde_json::json!({
                 "protocol":"brazikai-broker", "schema":1, "batch_versions":[1],
                 "material_only_controls":true, "activity_indicator":1,
+                "group_material_protocols":[1], "group_material_default":0,
+                "group_control_protocols":[1], "group_control_default":0,
                 "prepared_material_steer_protocols":[1], "prepared_material_steer_default":0,
                 "question_protocols":[2], "question_protocol_default":1,
                 "activity_send_protocols":[1], "activity_send_default":0,
