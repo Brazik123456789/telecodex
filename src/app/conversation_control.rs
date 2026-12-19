@@ -99,7 +99,9 @@ impl App {
             return Ok(json!({"data":rows,"nextCursor":page["nextCursor"]}));
         }
         let id = request.params.id.as_deref().context("thread ID required")?;
-        if matches!(request.kind, Kind::Attach) && !attach_supported {
+        if matches!(request.kind, Kind::Attach)
+            && (!attach_supported || self.shared.store.session_is_shared(key)?)
+        {
             return Ok(json!({"id":id,"scope":request.scope,"status":"unsupported"}));
         }
         // A metadata-only read lacks account scope. First prove exact membership through list.

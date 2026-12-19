@@ -167,6 +167,7 @@ pub(super) async fn request_telegram_approval(
     shared.pending_approvals.lock().await.insert(
         token.clone(),
         PendingApproval {
+            session_key: SessionKey::new(chat_id, thread_id),
             requester_user_id,
             responder: sender,
         },

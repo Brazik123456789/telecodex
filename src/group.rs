@@ -70,6 +70,12 @@ pub struct Params {
     pub expected_session_id: Option<i64>,
     pub expected_binding_epoch: Option<i64>,
     pub transfer_id: Option<String>,
+    pub link_id: Option<String>,
+    pub expected_target_session_id: Option<i64>,
+    pub expected_target_binding_epoch: Option<i64>,
+    pub expected_group_epoch: Option<i64>,
+    pub expected_thread_id: Option<String>,
+    pub expected_cwd: Option<String>,
 }
 impl Control {
     pub fn validate(&self) -> Result<()> {
@@ -82,7 +88,14 @@ impl Control {
         ensure!(
             matches!(
                 self.kind.as_str(),
-                "bindGroup" | "newGroup" | "session" | "transfer" | "transferStatus"
+                "bindGroup"
+                    | "newGroup"
+                    | "session"
+                    | "transfer"
+                    | "transferStatus"
+                    | "linkShared"
+                    | "sharedStatus"
+                    | "sharedSession"
             ),
             "unsupported group control"
         );
@@ -90,6 +103,12 @@ impl Control {
             ensure!(
                 uuid::Uuid::parse_str(self.params.transfer_id.as_deref().unwrap_or("")).is_ok(),
                 "invalid transfer ID"
+            );
+        }
+        if matches!(self.kind.as_str(), "linkShared" | "sharedStatus") {
+            ensure!(
+                uuid::Uuid::parse_str(self.params.link_id.as_deref().unwrap_or("")).is_ok(),
+                "invalid link ID"
             );
         }
         Ok(())

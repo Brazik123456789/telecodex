@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+"""Real native HTTP/SQLite journeys with a synthetic App Server; no live services."""
+import html
+import http.server
+import json
+import os
+import pathlib
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+
+
+def wait(predicate, detail=lambda: '', seconds=12):
+    until = time.monotonic() + seconds
+    while time.monotonic() < until:
+        value = predicate()
+        if value:
+            return value
+        threading.Event().wait(.02)
+    raise AssertionError('shared-dialog fixture timeout: ' + str(detail()))
+
+
+def main(binary):
+    with tempfile.TemporaryDirectory(prefix='native-shared-dialog-') as name:
+        root = pathlib.Path(name)
+        dbpath = root / 'state.sqlite'
+        updates, calls, controls = [], [], {}
+        lock = threading.Lock()
+        final_waiting, final_release = threading.Event(), threading.Event()
+        final_release.set()
+        fake = root / 'codex'
+        fake.write_text('''#!/usr/bin/python3
+import json,sys,os,time,threading
+from pathlib import Path
+root=Path(__file__).parent
+if sys.argv[1:]==['login','status']:
+ print('Logged in using synthetic local auth');sys.exit(0)
+output=threading.Lock()
+def send(v):
+ with output: print(json.dumps(v),flush=True)
+def done(thread,turn,label):
+ while not (root/('finish-'+label)).exists():time.sleep(.02)
+ send({'method':'item/started','params':{'threadId':thread,'turnId':turn,'item':{'type':'agentMessage','id':'answer','phase':'final_answer'}}})
+ send({'method':'item/agentMessage/delta','params':{'threadId':thread,'turnId':turn,'itemId':'answer','delta':'final/'+label}})
+ send({'method':'item/completed','params':{'threadId':thread,'turnId':turn,'item':{'type':'agentMessage','phase':'final_answer','id':'answer','text':'final/'+label}}})
+ send({'method':'turn/completed','params':{'threadId':thread,'turn':{'id':turn,'status':'completed'}}})
+thread='native-shared-exact';turn=''
+for line in sys.stdin:
+ r=json.loads(line);method=r.get('method');rid=r.get('id');p=r.get('params',{})
+ with open(root/'rpc.log','a') as f:f.write(json.dumps(r)+'\\n')
+ if rid is None:continue
+ result={}
+ if method in ('thread/start','thread/resume'):result={'thread':{'id':thread}}
+ if method=='model/list':result={'data':[{'id':'synthetic-model','isDefault':True}]}
+ if method=='turn/start':
+  text=p['input'][0]['text'];label=next((x for x in ['initial','private-active','group-active','private-again'] if x in text),'group-active')
+  turn='turn-'+label
+  (root/('seen-'+label)).touch()
+  while not (root/('ack-'+label)).exists():time.sleep(.02)
+  result={'turn':{'id':turn,'status':'inProgress'}}
+ if method=='turn/steer':result={'turnId':turn}
+ send({'id':rid,'result':result})
+ if method=='turn/start':threading.Thread(target=done,args=(thread,turn,label),daemon=True).start()
+''')
+        fake.chmod(0o700)
+
+        class Telegram(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                payload = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))) or b'{}')
+                method = self.path.rsplit('/', 1)[-1]
+                with lock:
+                    calls.append((method, payload))
+                result = True
+                if method == 'getMe':
+                    result = {'id': 123, 'is_bot': True, 'first_name': 'Fixture',
+                              'username': 'FixtureBot', 'has_topics_enabled': True}
+                elif method == 'getUpdates':
+                    with lock:
+                        result = updates[:]
+                        updates.clear()
+                    if not result:
+                        threading.Event().wait(.04)
+                elif method == 'brazikaiGroupResult':
+                    with lock:
+                        controls[payload['requestNonce']] = payload
+                elif method in ('sendMessage', 'editMessageText'):
+                    if 'final/private-active' in html.unescape(payload.get('text', '')):
+                        final_waiting.set()
+                        assert final_release.wait(12), 'terminal publication gate expired'
+                    result = {'message_id': len(calls) + 100,
+                              'chat': {'id': payload['chat_id'], 'type': 'private' if payload['chat_id'] > 0 else 'supergroup'},
+                              'message_thread_id': payload.get('message_thread_id', 0), 'text': payload['text']}
+                data = json.dumps({'ok': True, 'result': result}).encode()
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                try:
+                    self.wfile.write(data)
+                except BrokenPipeError:
+                    pass
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Telegram)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        token = root / 'token'
+        token.write_text('synthetic-secret')
+        token.chmod(0o600)
+        cfg = root / 'fixture.toml'
+        cfg.write_text(f'''db_path="{dbpath}"
+startup_admin_ids=[100]
+poll_timeout_seconds=1
+edit_debounce_ms=25
+[telegram]
+bot_token_file="{token}"
+api_base="http://127.0.0.1:{server.server_port}"
+trusted_broker=true
+prepared_material_steer_v1=true
+group_material_v1=true
+group_control_v1=true
+show_unfinished_messages=false
+[codex]
+binary="{fake}"
+default_cwd="{root}"
+auto_attach_latest_history=false
+import_cli_history=false
+import_desktop_history=false
+''')
+        env = dict(os.environ, HOME=name, CODEX_HOME=str(root / 'home'), RUST_LOG='warn')
+        process = subprocess.Popen([binary, str(cfg)], cwd=root, env=env,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        counter = 0
+
+        def query(sql, params=()):
+            if not dbpath.exists():
+                return []
+            with sqlite3.connect(dbpath, timeout=1) as db:
+                try:
+                    return db.execute(sql, params).fetchall()
+                except sqlite3.OperationalError as error:
+                    if 'no such table' not in str(error):
+                        raise
+                    return []
+
+        def rpc():
+            path = root / 'rpc.log'
+            return [json.loads(row) for row in path.read_text().splitlines()] if path.exists() else []
+
+        def submit(update):
+            nonlocal counter
+            counter += 1
+            update['update_id'] = counter
+            with lock:
+                updates.append(update)
+            return counter
+
+        def message(text, chat=100, topic=0, author=100):
+            return {'message_id': counter + 1, 'chat': {'id': chat, 'type': 'private' if chat > 0 else 'supergroup'},
+                    'message_thread_id': topic, 'from': {'id': author, 'is_bot': False, 'first_name': 'Synthetic'}, 'text': text}
+
+        def control(kind, params):
+            nonce = str(uuid.uuid4())
+            submit({'brazikai_group_control': {'version': 1, 'requestNonce': nonce,
+                    'ownerId': 100, 'kind': kind, 'params': params}})
+            return wait(lambda: controls.get(nonce), lambda: query('SELECT update_id,status FROM incoming_updates'))
+
+        def status(id, value):
+            return query('SELECT status FROM incoming_updates WHERE update_id=?', (id,)) == [(value,)]
+
+        def group_input(label, epoch):
+            receipt = str(uuid.uuid4())
+            anchor = message('Материалы пользователя\n[BRAZIKAI_MATERIAL_V1:' + receipt + ']', -100, 7, 200)
+            return {'message': anchor, 'brazikai_batch': {'version': 1, 'batch_id': receipt, 'messages': [anchor]},
+                    'brazikai_group_input': {'version': 1, 'grantId': str(uuid.uuid4()), 'ownerId': 100, 'authorId': 200,
+                     'scope': '-100:7', 'bindingEpoch': epoch, 'policyVersion': 1, 'materialReceipt': receipt}}, label
+
+        try:
+            # Establish the existing native history through the real private ingress.
+            (root / 'ack-initial').touch()
+            (root / 'finish-initial').touch()
+            first = submit({'message': message('initial')})
+            wait(lambda: status(first, 'settled'), lambda: (query('SELECT * FROM incoming_updates'), rpc()))
+            source = control('session', {'scope': '100:0'})['result']
+            target = control('bindGroup', {'scope': '-100:7'})['result']
+            link_id = str(uuid.uuid4())
+            params = {'linkId': link_id, 'sourceScope': '100:0', 'targetScope': '-100:7',
+                      'expectedSessionId': source['sessionId'], 'expectedBindingEpoch': source['bindingEpoch'],
+                      'expectedTargetSessionId': target['sessionId'], 'expectedTargetBindingEpoch': target['bindingEpoch'],
+                      'expectedGroupEpoch': target['groupEpoch'], 'expectedThreadId': source['threadId'], 'expectedCwd': source['cwd']}
+            receipt = control('linkShared', params)['result']
+            assert receipt['status'] == 'linked', receipt
+            assert control('linkShared', params)['result'] == receipt
+            assert control('sharedStatus', {'linkId': link_id})['result'] == receipt
+            epoch = receipt['groupEpoch']
+            # Delay provider ACK. Opposite-address work must never reach steer or queue.
+            active = submit({'message': message('private-active')})
+            wait(lambda: (root / 'seen-private-active').exists())
+            rejected, _ = group_input('group-preack', epoch)
+            rejected_id = submit(rejected)
+            wait(lambda: status(rejected_id, 'handled'))
+            assert len([r for r in rpc() if r.get('method') == 'turn/start']) == 2
+            assert not [r for r in rpc() if r.get('method') == 'turn/steer']
+            (root / 'ack-private-active').touch()
+            followup = submit({'message': message('same-address followup')})
+            wait(lambda: status(followup, 'started'), lambda: (query('SELECT update_id,status FROM incoming_updates'), rpc()))
+            assert len([r for r in rpc() if r.get('method') == 'turn/steer']) == 1
+            # A completed provider turn still owns its address throughout terminal HTTP.
+            final_release.clear()
+            (root / 'finish-private-active').touch()
+            wait(final_waiting.is_set, lambda: {'rpc':rpc(),'calls':[c for c in calls if c[0]!='getUpdates'][-20:],'inputs':query('SELECT update_id,status FROM incoming_updates'),'turns':query('SELECT id,status FROM turns')})
+            rejected, _ = group_input('group-terminal', epoch)
+            terminal_id = submit(rejected)
+            wait(lambda: status(terminal_id, 'handled'))
+            assert query('SELECT lane_state FROM shared_dialog_links') == [('busy',)]
+            final_release.set()
+            wait(lambda: query('SELECT lane_state FROM shared_dialog_links') == [('idle',)])
+            # Explicit new input after idle succeeds in the other address on the SAME thread.
+            (root / 'ack-group-active').touch()
+            (root / 'finish-group-active').touch()
+            # The prepared marker is deliberately the full provider input in this native-only fixture.
+            group, _ = group_input('group-active', epoch)
+            gid = submit(group)
+            wait(lambda: status(gid, 'settled'), lambda: (query('SELECT update_id,status FROM incoming_updates'), rpc()))
+            (root / 'ack-private-again').touch()
+            (root / 'finish-private-again').touch()
+            last = submit({'message': message('private-again')})
+            wait(lambda: status(last, 'settled'))
+            starts = [r for r in rpc() if r.get('method') == 'turn/start']
+            assert len(starts) == 4
+            assert {r['params']['threadId'] for r in starts} == {'native-shared-exact'}
+            assert query('SELECT chat_id,thread_id,codex_thread_id FROM sessions ORDER BY chat_id') == [(-100, 7, 'native-shared-exact'), (100, 0, 'native-shared-exact')]
+            for label, chat, topic in [('private-active', 100, 0), ('group-active', -100, 7), ('private-again', 100, 0)]:
+                sent = [p for method, p in calls if method in ('sendMessage', 'editMessageText') and 'final/' + label in html.unescape(p.get('text', ''))]
+                assert sent and all(p['chat_id'] == chat and p.get('message_thread_id', 0) == topic for p in sent), (label, sent)
+            for command in ['/new', '/cd /other', '/model other', '/clear', '/attach other', '/unlink', '/transfer', '/rebind']:
+                before = query('SELECT id,codex_thread_id,cwd,model FROM sessions ORDER BY id')
+                cid = submit({'message': message(command)})
+                wait(lambda: status(cid, 'handled'))
+                assert query('SELECT id,codex_thread_id,cwd,model FROM sessions ORDER BY id') == before
+            assert 'error' in control('newGroup', {'scope': '-100:7'})
+            assert control('sharedSession', {'scope': '100:0'})['result']['laneStatus'] == 'idle'
+            print(json.dumps({'scenario': 'shared_dialog_native_io', 'same_thread_private_group_private': True,
+                              'pre_ack_and_terminal_opposite_busy': True, 'same_address_steer': True,
+                              'addressed_outputs': True, 'linked_controls_rejected': True, 'provider_turns': len(starts)}), flush=True)
+        finally:
+            final_release.set()
+            for label in ['initial', 'private-active', 'group-active', 'private-again']:
+                (root / ('finish-' + label)).touch()
+                (root / ('ack-' + label)).touch()
+            process.terminate()
+            try:
+                _, error = process.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                _, error = process.communicate(timeout=5)
+            server.shutdown()
+            server.server_close()
+            if sys.exc_info()[0]:
+                print(error[-3000:], file=sys.stderr)
+
+
+if __name__ == '__main__':
+    main(str(pathlib.Path(sys.argv[1]).resolve()))

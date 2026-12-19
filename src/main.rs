@@ -33,6 +33,7 @@ async fn main() -> Result<()> {
                 "material_only_controls":true, "activity_indicator":1,
                 "group_material_protocols":[1], "group_material_default":0,
                 "group_control_protocols":[1], "group_control_default":0,
+                "shared_dialog_protocols":[1], "shared_dialog_default":0,
                 "prepared_material_steer_protocols":[1], "prepared_material_steer_default":0,
                 "question_protocols":[2], "question_protocol_default":1,
                 "activity_send_protocols":[1], "activity_send_default":0,

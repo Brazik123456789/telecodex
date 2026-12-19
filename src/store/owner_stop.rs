@@ -78,7 +78,7 @@ impl Store {
     }
     pub fn owner_stop_note(&self, session: i64) -> Result<Option<String>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let row:Option<StopBoundaryRow>=conn.query_row("SELECT turn_id,provider_turn,quiesced_at,terminal_status FROM owner_stop_intents WHERE session_id=?1 ORDER BY turn_id DESC LIMIT 1",[session],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+        let row:Option<StopBoundaryRow>=conn.query_row("SELECT turn_id,provider_turn,quiesced_at,terminal_status FROM owner_stop_intents WHERE session_id=?1 OR session_id IN(SELECT s.id FROM shared_dialog_links l JOIN sessions s ON s.id IN(l.source_session_id,l.target_session_id) AND s.creator_user_id=l.owner_id WHERE ?1 IN(l.source_session_id,l.target_session_id)) ORDER BY turn_id DESC LIMIT 1",[session],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
         if let Some((turn, terminal, closed, status)) = row {
             anyhow::ensure!(
                 terminal.is_some()

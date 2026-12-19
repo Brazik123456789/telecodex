@@ -2318,3 +2318,184 @@ async fn catalog_controls_reject_untrusted_owner_and_scope_before_prompt_or_io()
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn linked_missing_topic_keeps_membership_and_disables_base_chat_fallback() {
+    let (mut app, _db) = sample_app();
+    // Even a regression in the pre-HTTP guard can only contact an unused loopback port.
+    Arc::get_mut(&mut app.shared).unwrap().telegram =
+        TelegramClient::new("fixture".into(), "http://127.0.0.1:9".into());
+    let store = &app.shared.store;
+    let source = SessionKey::new(100, None);
+    let target = SessionKey::new(-100, Some(7));
+    store
+        .ensure_session(source, 100, &app.shared.session_defaults)
+        .unwrap();
+    store
+        .attach_session_codex_thread(source, "native-same")
+        .unwrap();
+    let from = store.group_session(source, 100).unwrap();
+    let to = store
+        .group_bind(target, 100, &app.shared.session_defaults)
+        .unwrap();
+    let c=serde_json::from_value(serde_json::json!({"version":1,"requestNonce":Uuid::now_v7(),"ownerId":100,"kind":"linkShared","params":{"linkId":Uuid::now_v7(),"sourceScope":"100:0","targetScope":"-100:7","expectedSessionId":from["sessionId"],"expectedBindingEpoch":from["bindingEpoch"],"expectedTargetSessionId":to["sessionId"],"expectedTargetBindingEpoch":to["bindingEpoch"],"expectedGroupEpoch":to["groupEpoch"],"expectedThreadId":"native-same","expectedCwd":from["cwd"]}})).unwrap();
+    store.link_shared(&c, 0).unwrap();
+    let error = anyhow::Error::new(TelegramError {
+        status: reqwest::StatusCode::BAD_REQUEST,
+        description: "Bad Request: message thread not found".into(),
+        retry_after: None,
+    });
+    let result = app
+        .retry_status_without_missing_thread(-100, Some(7), "private output", &error)
+        .await
+        .unwrap_err();
+    assert!(result.to_string().contains("address preserved"));
+    let help = CommandHelp {
+        text: "output".into(),
+        quick_commands: vec![],
+    };
+    let result = app
+        .retry_help_without_missing_thread(-100, Some(7), &help, None, &error)
+        .await
+        .unwrap_err();
+    assert!(result.to_string().contains("address preserved"));
+    let session = store.get_session(target).unwrap().unwrap();
+    let environment = CodexEnvironmentSummary {
+        cwd: PathBuf::from("/wrong"),
+        name: "automatic".into(),
+        latest_thread_id: Some("other".into()),
+        updated_at: "now".into(),
+    };
+    assert!(
+        app.sync_environment_topic_metadata(-100, &environment, &session)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .get_session(target)
+            .unwrap()
+            .unwrap()
+            .codex_thread_id
+            .as_deref(),
+        Some("native-same")
+    );
+    assert_eq!(
+        store.shared_session(source, 100).unwrap()["laneStatus"],
+        "idle"
+    );
+}
+
+#[tokio::test]
+async fn linked_stop_with_pending_question_preserves_binding_and_stale_cancel_is_scoped() {
+    use crate::store::questions::QuestionSet;
+    for from_group in [false, true] {
+        let (mut app, _db) = sample_app();
+        let shared = Arc::get_mut(&mut app.shared).unwrap();
+        shared.config.telegram.questions_v2 = true;
+        shared.telegram = TelegramClient::new("fixture".into(), "http://127.0.0.1:9".into());
+        let store = &app.shared.store;
+        let source = SessionKey::new(100, None);
+        let target = SessionKey::new(-100, Some(7));
+        store
+            .ensure_session(source, 100, &app.shared.session_defaults)
+            .unwrap();
+        store
+            .attach_session_codex_thread(source, "native-same")
+            .unwrap();
+        let from = store.group_session(source, 100).unwrap();
+        let to = store
+            .group_bind(target, 100, &app.shared.session_defaults)
+            .unwrap();
+        let c=serde_json::from_value(serde_json::json!({"version":1,"requestNonce":Uuid::now_v7(),"ownerId":100,"kind":"linkShared","params":{"linkId":Uuid::now_v7(),"sourceScope":"100:0","targetScope":"-100:7","expectedSessionId":from["sessionId"],"expectedBindingEpoch":from["bindingEpoch"],"expectedTargetSessionId":to["sessionId"],"expectedTargetBindingEpoch":to["bindingEpoch"],"expectedGroupEpoch":to["groupEpoch"],"expectedThreadId":"native-same","expectedCwd":from["cwd"]}})).unwrap();
+        let receipt = store.link_shared(&c, 0).unwrap();
+        let (origin, other) = if from_group {
+            (target, source)
+        } else {
+            (source, target)
+        };
+        let session = store.get_session(origin).unwrap().unwrap();
+        let request = TurnRequest {
+            session_key: origin,
+            from_user_id: 100,
+            prompt: "pending question".into(),
+            runtime_instructions: None,
+            attachments: vec![],
+            review_mode: None,
+            override_search_mode: None,
+        };
+        let turn = store.record_turn_started(session.id, &request).unwrap();
+        let set=QuestionSet{token:"linked-pending".into(),key:origin,owner:100,local_turn:turn,request_id:NativeRequestId::Number(17),revoked:false,items:vec![],request:serde_json::from_value(serde_json::json!({"threadId":"native-same","turnId":"provider-turn","itemId":"item","isBlocking":true,"questions":[{"id":"one","header":"One","question":"Choose","options":null}]})).unwrap()};
+        store.create_question_set(&set).unwrap();
+        let set = store.question_set(&set.token).unwrap().unwrap();
+        store.claim_question_display(&set.token, 0).unwrap();
+        store.question_display_receipt(&set, 0, Some(500)).unwrap();
+        assert!(store.question_scope_current(&set).unwrap());
+        let cancel = CancellationToken::new();
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        app.workers.lock().await.insert(
+            origin,
+            SessionWorkerHandle {
+                sender,
+                cancel: Arc::new(StdMutex::new(Some(cancel.clone()))),
+                steer: Arc::new(StdMutex::new(None)),
+            },
+        );
+        // The other address must neither cancel the worker nor revoke its questions.
+        assert!(!app.stop_session(other, 100).await.unwrap());
+        assert!(!cancel.is_cancelled());
+        assert!(store.question_scope_current(&set).unwrap());
+        let update:crate::telegram::Update=serde_json::from_value(serde_json::json!({"update_id":77,"message":{"message_id":77,"chat":{"id":origin.chat_id,"type":if from_group {"supergroup"} else {"private"}},"message_thread_id":origin.thread_id,"from":{"id":100,"is_bot":false,"first_name":"Owner"},"text":"/stop"}})).unwrap();
+        store.admit_update(&update).unwrap();
+        store.begin_update(77).unwrap();
+        assert!(
+            HUMAN_UPDATE_ID
+                .scope(77, app.stop_session(origin, 100))
+                .await
+                .unwrap()
+        );
+        assert!(cancel.is_cancelled());
+        let revoked = store.question_set(&set.token).unwrap().unwrap();
+        assert!(revoked.revoked);
+        assert!(!store.question_scope_current(&set).unwrap());
+        assert_eq!(
+            store
+                .shared_status(receipt["linkId"].as_str().unwrap(), 100)
+                .unwrap(),
+            receipt
+        );
+        assert_eq!(
+            store.group_session(source, 100).unwrap()["bindingEpoch"],
+            receipt["sourceBindingEpoch"]
+        );
+        assert_eq!(
+            store.group_session(target, 100).unwrap()["bindingEpoch"],
+            receipt["targetBindingEpoch"]
+        );
+        let old_message:Message=serde_json::from_value(serde_json::json!({"message_id":500,"chat":{"id":origin.chat_id,"type":if from_group {"supergroup"} else {"private"}},"message_thread_id":origin.thread_id})).unwrap();
+        // The old exact-address callback returns before any provider or HTTP action.
+        assert!(
+            questions_v2::callback(&app, &old_message, 100, "q2:linked-pending:0:cancel")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.owner_stop_state(turn).unwrap().as_deref(),
+            Some("unknown")
+        );
+        let next = store.get_session(other).unwrap().unwrap().id;
+        assert!(store.owner_stop_note(next).is_err());
+        store
+            .record_owner_stop_terminal(turn, "native-same", "provider-turn", "cancelled")
+            .unwrap();
+        assert!(store.owner_stop_note(next).is_err());
+        store.record_owner_stop_quiesced(turn).unwrap();
+        assert!(
+            store
+                .owner_stop_note(next)
+                .unwrap()
+                .unwrap()
+                .contains("NEW task")
+        );
+    }
+}

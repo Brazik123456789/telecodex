@@ -210,6 +210,7 @@ impl HistoryPageCache {
 }
 
 struct PendingApproval {
+    session_key: SessionKey,
     requester_user_id: i64,
     responder: oneshot::Sender<CodexApprovalDecision>,
 }
@@ -354,6 +355,9 @@ impl App {
                                             }.await;
                                             if let Err(error) = app.shared.store.finish_update_dispatch(update_id, result.is_ok()) {
                                                 tracing::error!("failed to record update dispatch: {error:#}");
+                                            }
+                                            if let Err(error) = app.shared.store.finish_shared_dispatch(update_id) {
+                                                tracing::error!("failed to record shared dispatch: {error:#}");
                                             }
                                             if let Err(error) = result {
                                                 tracing::error!("update processing failed: {error:#}");
@@ -551,6 +555,12 @@ impl App {
         if !material_only && is_foreign_bot_command(text, self.shared.bot_username.as_deref()) {
             return Ok(());
         }
+        let shared_key = SessionKey::new(message.chat.id, message.message_thread_id);
+        if (material_only || normalize_command(text, self.shared.bot_username.as_deref()).is_none())
+            && !self.admit_shared_task(shared_key, from.id).await?
+        {
+            return Ok(());
+        }
         let question_eligible = batch.is_none()
             && message.forward_origin.is_none()
             && message.forward_date.is_none()
@@ -670,6 +680,27 @@ impl App {
         let Some(data) = callback.data else {
             return Ok(());
         };
+        let callback_key = SessionKey::new(message.chat.id, message.message_thread_id);
+        if self.shared.store.session_is_shared(callback_key)? {
+            if data.starts_with("ses:") || data.starts_with("env:") {
+                self.send_status(
+                    message.chat.id,
+                    message.message_thread_id,
+                    "Перепривязка связанного диалога пока не поддерживается.",
+                )
+                .await?;
+                return Ok(());
+            }
+            if (data.starts_with("q:")
+                || data.starts_with("q2:")
+                || parse_approval_callback_data(&data).is_some())
+                && !self
+                    .admit_shared_task(callback_key, callback.from.id)
+                    .await?
+            {
+                return Ok(());
+            }
+        }
         if self.shared.config.telegram.questions_v2
             && questions_v2::callback(self, &message, callback.from.id, &data).await?
         {
@@ -691,8 +722,9 @@ impl App {
                 let mut approvals = self.shared.pending_approvals.lock().await;
                 match approvals.remove(&token) {
                     Some(pending)
-                        if pending.requester_user_id == callback.from.id
-                            || user.role == UserRole::Admin =>
+                        if pending.session_key == callback_key
+                            && (pending.requester_user_id == callback.from.id
+                                || user.role == UserRole::Admin) =>
                     {
                         Some(pending)
                     }
@@ -843,6 +875,44 @@ impl App {
                 return Ok(true);
             }
         };
+        if self.shared.store.session_is_shared(session_key)? {
+            let readonly = matches!(
+                &parsed,
+                ParsedInput::Bridge(
+                    BridgeCommand::Pwd
+                        | BridgeCommand::Sessions
+                        | BridgeCommand::History
+                        | BridgeCommand::Status
+                        | BridgeCommand::Questions
+                        | BridgeCommand::Stop
+                        | BridgeCommand::Limits
+                        | BridgeCommand::LaneCheck
+                        | BridgeCommand::Model { model: None }
+                        | BridgeCommand::Think { level: None }
+                        | BridgeCommand::Prompt { prompt: None }
+                        | BridgeCommand::Fast {
+                            mode: FastMode::Status
+                        }
+                )
+            );
+            let task = !matches!(
+                command.as_str(),
+                "/attach" | "/transfer" | "/unlink" | "/rebind"
+            ) && matches!(
+                &parsed,
+                ParsedInput::Forward(_)
+                    | ParsedInput::Bridge(
+                        BridgeCommand::Review(_) | BridgeCommand::RetryTurn { .. }
+                    )
+            );
+            if !readonly && !task {
+                self.send_status(message.chat.id,message.message_thread_id,"Изменение связанного диалога пока не поддерживается. История и оба входа сохранены.").await?;
+                return Ok(true);
+            }
+            if task && !self.admit_shared_task(session_key, user.tg_user_id).await? {
+                return Ok(true);
+            }
+        }
         if parsed_input_requires_codex_auth(&parsed)
             && !self
                 .ensure_codex_authenticated(message.chat.id, message.message_thread_id)
@@ -1904,6 +1974,22 @@ impl App {
         .await
     }
 
+    async fn admit_shared_task(&self, key: SessionKey, author: i64) -> Result<bool> {
+        let Some(update) = HUMAN_UPDATE_ID.try_with(|id| *id).ok() else {
+            anyhow::ensure!(
+                !self.shared.store.session_is_shared(key)?,
+                "shared task requires durable ingress"
+            );
+            return Ok(true);
+        };
+        let state = self.shared.store.claim_shared_input(key, author, update)?;
+        if matches!(state, "accepted" | "unlinked") {
+            return Ok(true);
+        }
+        self.send_status(key.chat_id,Some(key.thread_id).filter(|v|*v!=0),if state=="unknown" {"Исход предыдущей задачи неизвестен. Диалог удерживается до сверки; автоматического повтора не будет."} else {"Диалог занят задачей из другого входа. Дождитесь её завершения и отправьте запрос снова."}).await?;
+        Ok(false)
+    }
+
     async fn enqueue_turn(&self, request: TurnRequest, chat_kind: &str) -> Result<()> {
         self.enqueue_turn_inner(request, chat_kind, None).await
     }
@@ -1924,6 +2010,12 @@ impl App {
         chat_kind: &str,
         question_origin: Option<String>,
     ) -> Result<()> {
+        if !self
+            .admit_shared_task(request.session_key, request.from_user_id)
+            .await?
+        {
+            return Ok(());
+        }
         self.ensure_session(request.session_key, request.from_user_id)?;
         let handle = self.worker_for(request.session_key).await?;
         let update_id = HUMAN_UPDATE_ID.try_with(|id| *id).ok();
@@ -1955,6 +2047,9 @@ impl App {
         from_user_id: i64,
         text: &str,
     ) -> Result<bool> {
+        if !self.admit_shared_task(session_key, from_user_id).await? {
+            return Ok(true);
+        }
         let active = {
             let workers = self.workers.lock().await;
             let Some(worker) = workers.get(&session_key) else {
@@ -2063,6 +2158,11 @@ impl App {
                 if let Some(id) = update_id {
                     if let Err(error) = shared.store.finish_update_turn(id, result.is_ok()) {
                         tracing::error!("failed to record input turn outcome: {error:#}");
+                    }
+                }
+                if let Some(id) = update_id {
+                    if let Err(error) = shared.store.finish_shared_turn(id, result.is_ok()) {
+                        tracing::error!("failed to record shared terminal publication: {error:#}");
                     }
                 }
                 if let Err(error) = result {

@@ -266,12 +266,21 @@ impl Store {
     }
 
     pub fn revoke_question_sets(&self, key: SessionKey) -> Result<()> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        conn.execute("UPDATE sessions SET manual_generation=manual_generation+1 WHERE chat_id=?1 AND thread_id=?2",params![key.chat_id,key.thread_id])?;
-        conn.execute(
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let linked:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM shared_dialog_links l JOIN sessions s ON s.id IN(l.source_session_id,l.target_session_id) WHERE s.chat_id=?1 AND s.thread_id=?2)",params![key.chat_id,key.thread_id],|r|r.get(0))?;
+        // A linked stop retires question controls, not the immutable thread binding.
+        let sql = if linked {
+            "UPDATE sessions SET question_epoch=question_epoch+1 WHERE chat_id=?1 AND thread_id=?2"
+        } else {
+            "UPDATE sessions SET manual_generation=manual_generation+1 WHERE chat_id=?1 AND thread_id=?2"
+        };
+        tx.execute(sql, params![key.chat_id, key.thread_id])?;
+        tx.execute(
             "UPDATE question_sets_v2 SET revoked=1 WHERE chat_id=?1 AND topic_id=?2",
             params![key.chat_id, key.thread_id],
         )?;
+        tx.commit()?;
         Ok(())
     }
 

@@ -376,6 +376,13 @@ impl App {
         if !is_message_thread_not_found(error) {
             return Ok(false);
         }
+        anyhow::ensure!(
+            !self
+                .shared
+                .store
+                .session_is_shared(SessionKey::new(chat_id, Some(thread_id)))?,
+            "linked topic unavailable; address preserved"
+        );
         self.shared
             .store
             .delete_session(SessionKey::new(chat_id, Some(thread_id)))
@@ -402,6 +409,13 @@ impl App {
         if !is_message_thread_not_found(error) {
             return Ok(false);
         }
+        anyhow::ensure!(
+            !self
+                .shared
+                .store
+                .session_is_shared(SessionKey::new(chat_id, Some(thread_id)))?,
+            "linked topic unavailable; address preserved"
+        );
         self.shared
             .store
             .delete_session(SessionKey::new(chat_id, Some(thread_id)))
