@@ -2,7 +2,15 @@
 use super::*;
 impl Store {
     pub(super) fn init_owner_stop_schema(&self) -> Result<()> {
-        self.conn.lock().expect("store mutex poisoned").execute_batch("CREATE TABLE IF NOT EXISTS owner_stop_intents(turn_id INTEGER PRIMARY KEY,session_id INTEGER NOT NULL,owner INTEGER NOT NULL,chat_id INTEGER NOT NULL,topic INTEGER NOT NULL,stop_update INTEGER NOT NULL,thread TEXT,requested_at TEXT NOT NULL,provider_turn TEXT,terminal_at TEXT,quiesced_at TEXT);")?;
+        self.conn.lock().expect("store mutex poisoned").execute_batch("CREATE TABLE IF NOT EXISTS owner_stop_intents(turn_id INTEGER PRIMARY KEY,session_id INTEGER NOT NULL,owner INTEGER NOT NULL,chat_id INTEGER NOT NULL,topic INTEGER NOT NULL,stop_update INTEGER NOT NULL,thread TEXT,requested_at TEXT NOT NULL,provider_turn TEXT,terminal_at TEXT,quiesced_at TEXT,terminal_status TEXT);")?;
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let fields = conn
+            .prepare("PRAGMA table_info(owner_stop_intents)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !fields.iter().any(|name| name == "terminal_status") {
+            conn.execute_batch("ALTER TABLE owner_stop_intents ADD COLUMN terminal_status TEXT")?;
+        }
         Ok(())
     }
     pub fn is_session_owner(&self, key: SessionKey, owner: i64) -> Result<bool> {
@@ -43,8 +51,18 @@ impl Store {
         conn.execute("INSERT OR IGNORE INTO owner_stop_intents(turn_id,session_id,owner,chat_id,topic,stop_update,thread,requested_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![rows[0].0,rows[0].1,owner,key.chat_id,key.thread_id,update,rows[0].2,now_string()])?;
         Ok(rows[0].0)
     }
-    pub fn record_owner_stop_terminal(&self, local: i64, thread: &str, turn: &str) -> Result<()> {
-        self.conn.lock().expect("store mutex poisoned").execute("UPDATE owner_stop_intents SET provider_turn=?3,terminal_at=?4 WHERE turn_id=?1 AND thread=?2 AND provider_turn IS NULL",params![local,thread,turn,now_string()])?;
+    pub fn record_owner_stop_terminal(
+        &self,
+        local: i64,
+        thread: &str,
+        turn: &str,
+        status: &str,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            matches!(status, "completed" | "failed" | "cancelled"),
+            "known exact terminal required"
+        );
+        self.conn.lock().expect("store mutex poisoned").execute("UPDATE owner_stop_intents SET provider_turn=?3,terminal_at=?4,terminal_status=?5 WHERE turn_id=?1 AND thread=?2 AND provider_turn IS NULL",params![local,thread,turn,now_string(),status])?;
         Ok(())
     }
     pub fn record_owner_stop_quiesced(&self, local: i64) -> Result<()> {
@@ -54,8 +72,8 @@ impl Store {
         )?;
         Ok(())
     }
-    pub fn owner_stop_state(&self, local: i64) -> Result<Option<bool>> {
-        Ok(self.conn.lock().expect("store mutex poisoned").query_row("SELECT provider_turn IS NOT NULL AND quiesced_at IS NOT NULL FROM owner_stop_intents WHERE turn_id=?1",[local],|r|r.get(0)).optional()?)
+    pub fn owner_stop_state(&self, local: i64) -> Result<Option<String>> {
+        Ok(self.conn.lock().expect("store mutex poisoned").query_row("SELECT CASE WHEN provider_turn IS NOT NULL AND quiesced_at IS NOT NULL THEN terminal_status ELSE 'unknown' END FROM owner_stop_intents WHERE turn_id=?1",[local],|r|r.get(0)).optional()?)
     }
     pub fn owner_stop_fresh_input(&self, session: i64, update: Option<i64>) -> Result<()> {
         let stop:Option<i64>=self.conn.lock().expect("store mutex poisoned").query_row("SELECT stop_update FROM owner_stop_intents WHERE session_id=?1 ORDER BY turn_id DESC LIMIT 1",[session],|r|r.get(0)).optional()?;
@@ -69,10 +87,15 @@ impl Store {
     }
     pub fn owner_stop_note(&self, session: i64) -> Result<Option<String>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let row:Option<(i64,Option<String>,Option<String>)>=conn.query_row("SELECT turn_id,provider_turn,quiesced_at FROM owner_stop_intents WHERE session_id=?1 ORDER BY turn_id DESC LIMIT 1",[session],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-        if let Some((turn, terminal, closed)) = row {
+        let row:Option<(i64,Option<String>,Option<String>,Option<String>)>=conn.query_row("SELECT turn_id,provider_turn,quiesced_at,terminal_status FROM owner_stop_intents WHERE session_id=?1 ORDER BY turn_id DESC LIMIT 1",[session],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+        if let Some((turn, terminal, closed, status)) = row {
             anyhow::ensure!(
-                terminal.is_some() && closed.is_some(),
+                terminal.is_some()
+                    && closed.is_some()
+                    && matches!(
+                        status.as_deref(),
+                        Some("completed" | "failed" | "cancelled")
+                    ),
                 "Previous owner stop is unconfirmed; fresh request held without replay"
             );
             return Ok(Some(format!(
@@ -142,12 +165,12 @@ mod tests {
         assert!(store.owner_stop_fresh_input(session.id, Some(8)).is_err());
         assert!(store.owner_stop_fresh_input(session.id, Some(10)).is_ok());
         store
-            .record_owner_stop_terminal(turn, "foreign", "provider")
+            .record_owner_stop_terminal(turn, "foreign", "provider", "cancelled")
             .unwrap();
         store.record_owner_stop_quiesced(turn).unwrap();
         assert!(store.owner_stop_note(session.id).is_err());
         store
-            .record_owner_stop_terminal(turn, "thread", "provider")
+            .record_owner_stop_terminal(turn, "thread", "provider", "cancelled")
             .unwrap();
         assert!(
             store

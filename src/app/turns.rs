@@ -213,7 +213,7 @@ pub(super) async fn process_turn(
                     let cancel = approval_cancel.clone();
                     async move {
                         match event {
-                            CodexEvent::ProviderCancelled{thread,turn}=>{if let Err(error)=shared.store.record_owner_stop_terminal(turn_id,&thread,&turn){tracing::warn!("stop terminal journal unavailable: {error:#}");}Ok(CodexEventOutcome::None)}
+                            CodexEvent::ProviderTerminal{thread,turn,status}=>{if let Err(error)=shared.store.record_owner_stop_terminal(turn_id,&thread,&turn,&status){tracing::warn!("stop terminal journal unavailable: {error:#}");}Ok(CodexEventOutcome::None)}
                             CodexEvent::TransportClosed=>{if let Err(error)=shared.store.record_owner_stop_quiesced(turn_id){tracing::warn!("stop quiescence journal unavailable: {error:#}");}Ok(CodexEventOutcome::None)}
                             CodexEvent::BeforeProviderWrite{kind,thread_id,question_update_id:steer_update,request_id}=>{
                                 let update=if kind==crate::question_retention::DispatchKind::Start {question_update_id}else{steer_update};
@@ -367,7 +367,8 @@ pub(super) async fn process_turn(
                 result
             }
             Err(error) => {
-                let status = if error.to_string().contains("cancelled") {
+                let known_stop=shared.store.owner_stop_state(turn_id)?;
+                let status = if known_stop.as_deref()==Some("failed") {"failed"} else if error.to_string().contains("cancelled") {
                     "cancelled"
                 } else {
                     "failed"
@@ -553,10 +554,11 @@ async fn finish_failed_turn(
     recovery_note: Option<String>,
 ) -> Result<()> {
     store.record_turn_finished(turn_id, status, None)?;
-    let mut message = match store.owner_stop_state(turn_id)? {
-        Some(true)=>"⏹ Текущая задача отменена. Можно отправить новый промпт в этом же диалоге. История сохранена; отмена не откатывает уже выполненные действия.".to_string(),
-        Some(false)=>"❔ Остановка текущей задачи запрошена, но подтверждение отмены не получено. Автоматического повтора не будет; нужна сверка /status.".to_string(),
-        None=>format!("Turn {status}: {error:#}"),
+    let stop_state = store.owner_stop_state(turn_id)?;
+    let mut message = match stop_state.as_deref() {
+        Some("cancelled")=>"⏹ Текущая задача отменена. Можно отправить новый промпт в этом же диалоге. История сохранена; отмена не откатывает уже выполненные действия.".to_string(),
+        Some("unknown")=>"❔ Остановка текущей задачи запрошена, но подтверждение отмены не получено. Автоматического повтора не будет; нужна сверка /status.".to_string(),
+        _=>format!("Turn {status}: {error:#}"),
     };
     if let Some(note) = recovery_note {
         message.push_str("\n\n");
@@ -798,7 +800,7 @@ impl LiveTurnSink {
             }
         }
         match event {
-            CodexEvent::ProviderCancelled { .. } | CodexEvent::TransportClosed => return Ok(()),
+            CodexEvent::ProviderTerminal { .. } | CodexEvent::TransportClosed => return Ok(()),
             CodexEvent::TurnEnded => {
                 self.stop_activity().await;
                 return Ok(());

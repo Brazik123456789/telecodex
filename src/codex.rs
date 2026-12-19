@@ -63,9 +63,10 @@ pub enum CodexEvent {
     QualifiedWork,
     CommentaryPublished,
     TurnEnded,
-    ProviderCancelled {
+    ProviderTerminal {
         thread: String,
         turn: String,
+        status: String,
     },
     TransportClosed,
     Progress(String),
@@ -805,7 +806,7 @@ where
     if let Some(error) = turn_error {
         bail!("{error}");
     }
-    if cancelled {
+    if cancelled && !turn_completed {
         bail!("codex turn cancelled");
     }
     Ok(summary)
@@ -1026,6 +1027,18 @@ where
             }) else {
                 return Ok(());
             };
+            let terminal_status = match status {
+                completion::Status::Completed => "completed",
+                completion::Status::Failed => "failed",
+                completion::Status::Cancelled => "cancelled",
+                _ => unreachable!(),
+            };
+            let _ = on_event(CodexEvent::ProviderTerminal {
+                thread: params["threadId"].as_str().unwrap_or_default().into(),
+                turn: params["turn"]["id"].as_str().unwrap_or_default().into(),
+                status: terminal_status.into(),
+            })
+            .await?;
             summary.terminal_completed = status == completion::Status::Completed;
             if status == completion::Status::Failed {
                 *turn_error = Some(
@@ -1036,11 +1049,6 @@ where
                         .to_string(),
                 );
             } else if status == completion::Status::Cancelled {
-                let _ = on_event(CodexEvent::ProviderCancelled {
-                    thread: params["threadId"].as_str().unwrap_or_default().into(),
-                    turn: params["turn"]["id"].as_str().unwrap_or_default().into(),
-                })
-                .await?;
                 *turn_error = Some("codex turn cancelled".to_string());
             }
             *active_turn_id = None;
@@ -1249,7 +1257,7 @@ where
     loop {
         tokio::select! {
           _=cancel.cancelled()=>{terminate_child(&mut child).await; let _=stderr_task.await; bail!("codex turn cancelled");}
-          next_line=stdout_lines.next_line()=>{match next_line.context("reading codex stdout failed")?{Some(line)=>{if let Some(event)=parse_exec_event(&line)?{match &event{CodexEvent::ThreadStarted(thread_id)=>summary.codex_thread_id=Some(thread_id.clone()),CodexEvent::AssistantText(text)|CodexEvent::CommentaryCompleted(text)|CodexEvent::FinalAnswerCompleted(text)=>summary.assistant_text=text.clone(),CodexEvent::QualifiedWork|CodexEvent::CommentaryPublished|CodexEvent::TurnEnded|CodexEvent::ProviderCancelled{..}|CodexEvent::TransportClosed|CodexEvent::BeforeProviderWrite{..}|CodexEvent::RuntimeState(_)|CodexEvent::FinalAnswerStarted|CodexEvent::Progress(_)|CodexEvent::ApprovalRequest(_)|CodexEvent::UserInputRequest { .. }|CodexEvent::UserInputClosed(_)|CodexEvent::UserInputAnswered(_)=>{}} let _ = on_event(event).await?;}},None=>break,}}
+          next_line=stdout_lines.next_line()=>{match next_line.context("reading codex stdout failed")?{Some(line)=>{if let Some(event)=parse_exec_event(&line)?{match &event{CodexEvent::ThreadStarted(thread_id)=>summary.codex_thread_id=Some(thread_id.clone()),CodexEvent::AssistantText(text)|CodexEvent::CommentaryCompleted(text)|CodexEvent::FinalAnswerCompleted(text)=>summary.assistant_text=text.clone(),CodexEvent::QualifiedWork|CodexEvent::CommentaryPublished|CodexEvent::TurnEnded|CodexEvent::ProviderTerminal{..}|CodexEvent::TransportClosed|CodexEvent::BeforeProviderWrite{..}|CodexEvent::RuntimeState(_)|CodexEvent::FinalAnswerStarted|CodexEvent::Progress(_)|CodexEvent::ApprovalRequest(_)|CodexEvent::UserInputRequest { .. }|CodexEvent::UserInputClosed(_)|CodexEvent::UserInputAnswered(_)=>{}} let _ = on_event(event).await?;}},None=>break,}}
         }
     }
     let status = child.wait().await.context("waiting for codex failed")?;
