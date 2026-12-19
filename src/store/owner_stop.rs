@@ -1,5 +1,6 @@
 //! Owner withdrawal is scoped to one current local turn, never a replay permission.
 use super::*;
+type StopBoundaryRow = (i64, Option<String>, Option<String>, Option<String>);
 impl Store {
     pub(super) fn init_owner_stop_schema(&self) -> Result<()> {
         self.conn.lock().expect("store mutex poisoned").execute_batch("CREATE TABLE IF NOT EXISTS owner_stop_intents(turn_id INTEGER PRIMARY KEY,session_id INTEGER NOT NULL,owner INTEGER NOT NULL,chat_id INTEGER NOT NULL,topic INTEGER NOT NULL,stop_update INTEGER NOT NULL,thread TEXT,requested_at TEXT NOT NULL,provider_turn TEXT,terminal_at TEXT,quiesced_at TEXT,terminal_status TEXT);")?;
@@ -87,7 +88,7 @@ impl Store {
     }
     pub fn owner_stop_note(&self, session: i64) -> Result<Option<String>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        let row:Option<(i64,Option<String>,Option<String>,Option<String>)>=conn.query_row("SELECT turn_id,provider_turn,quiesced_at,terminal_status FROM owner_stop_intents WHERE session_id=?1 ORDER BY turn_id DESC LIMIT 1",[session],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+        let row:Option<StopBoundaryRow>=conn.query_row("SELECT turn_id,provider_turn,quiesced_at,terminal_status FROM owner_stop_intents WHERE session_id=?1 ORDER BY turn_id DESC LIMIT 1",[session],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
         if let Some((turn, terminal, closed, status)) = row {
             anyhow::ensure!(
                 terminal.is_some()
