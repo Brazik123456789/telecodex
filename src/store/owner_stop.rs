@@ -76,16 +76,6 @@ impl Store {
     pub fn owner_stop_state(&self, local: i64) -> Result<Option<String>> {
         Ok(self.conn.lock().expect("store mutex poisoned").query_row("SELECT CASE WHEN provider_turn IS NOT NULL AND quiesced_at IS NOT NULL THEN terminal_status ELSE 'unknown' END FROM owner_stop_intents WHERE turn_id=?1",[local],|r|r.get(0)).optional()?)
     }
-    pub fn owner_stop_fresh_input(&self, session: i64, update: Option<i64>) -> Result<()> {
-        let stop:Option<i64>=self.conn.lock().expect("store mutex poisoned").query_row("SELECT stop_update FROM owner_stop_intents WHERE session_id=?1 ORDER BY turn_id DESC LIMIT 1",[session],|r|r.get(0)).optional()?;
-        if let Some(stop) = stop {
-            anyhow::ensure!(
-                update.is_some_and(|id| id > stop),
-                "Pre-stop queued input is withdrawn; only a fresh post-stop prompt may run"
-            );
-        }
-        Ok(())
-    }
     pub fn owner_stop_note(&self, session: i64) -> Result<Option<String>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let row:Option<StopBoundaryRow>=conn.query_row("SELECT turn_id,provider_turn,quiesced_at,terminal_status FROM owner_stop_intents WHERE session_id=?1 ORDER BY turn_id DESC LIMIT 1",[session],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
@@ -163,8 +153,6 @@ mod tests {
         assert_eq!(store.record_owner_stop(key, 100, 9).unwrap(), turn);
         assert_eq!(store.record_owner_stop(key, 100, 9).unwrap(), turn);
         assert!(store.owner_stop_note(session.id).is_err());
-        assert!(store.owner_stop_fresh_input(session.id, Some(8)).is_err());
-        assert!(store.owner_stop_fresh_input(session.id, Some(10)).is_ok());
         store
             .record_owner_stop_terminal(turn, "foreign", "provider", "cancelled")
             .unwrap();

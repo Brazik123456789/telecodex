@@ -39,9 +39,6 @@ pub(super) async fn process_turn(
     }
     let session = resolve_session_codex_binding_from_history(&shared, session)?;
     let withdrawal = shared.store.owner_stop_note(session.id)?;
-    shared
-        .store
-        .owner_stop_fresh_input(session.id, queued.update_id)?;
     shared.store.set_session_busy(session.key, true)?;
     let turn_id = shared
         .store
