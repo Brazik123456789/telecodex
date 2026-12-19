@@ -38,6 +38,10 @@ pub(super) async fn process_turn(
         }
     }
     let session = resolve_session_codex_binding_from_history(&shared, session)?;
+    let withdrawal = shared.store.owner_stop_note(session.id)?;
+    shared
+        .store
+        .owner_stop_fresh_input(session.id, queued.update_id)?;
     shared.store.set_session_busy(session.key, true)?;
     let turn_id = shared
         .store
@@ -143,7 +147,14 @@ pub(super) async fn process_turn(
     };
     let mut runtime_request = queued.request.clone();
     enrich_audio_transcripts(&shared, &mut runtime_request, &turn_workspace, &sink).await;
-    let runtime_request = prepare_runtime_request(&session, &runtime_request, &turn_workspace);
+    let mut runtime_request = prepare_runtime_request(&session, &runtime_request, &turn_workspace);
+    if let Some(note) = withdrawal {
+        runtime_request.runtime_instructions = Some(format!(
+            "{}\n\n{}",
+            runtime_request.runtime_instructions.unwrap_or_default(),
+            note
+        ));
+    }
     let runtime_request = enrich_runtime_request_with_codex_history(&session, runtime_request);
     let runtime_request =
         enrich_runtime_request_with_context_pressure(&session, runtime_request).await;
@@ -202,6 +213,8 @@ pub(super) async fn process_turn(
                     let cancel = approval_cancel.clone();
                     async move {
                         match event {
+                            CodexEvent::ProviderCancelled{thread,turn}=>{if let Err(error)=shared.store.record_owner_stop_terminal(turn_id,&thread,&turn){tracing::warn!("stop terminal journal unavailable: {error:#}");}Ok(CodexEventOutcome::None)}
+                            CodexEvent::TransportClosed=>{if let Err(error)=shared.store.record_owner_stop_quiesced(turn_id){tracing::warn!("stop quiescence journal unavailable: {error:#}");}Ok(CodexEventOutcome::None)}
                             CodexEvent::BeforeProviderWrite{kind,thread_id,question_update_id:steer_update,request_id}=>{
                                 let update=if kind==crate::question_retention::DispatchKind::Start {question_update_id}else{steer_update};
                                 if cancel.is_cancelled() {bail!("native turn cancelled before provider write");}
@@ -540,7 +553,11 @@ async fn finish_failed_turn(
     recovery_note: Option<String>,
 ) -> Result<()> {
     store.record_turn_finished(turn_id, status, None)?;
-    let mut message = format!("Turn {status}: {error:#}");
+    let mut message = match store.owner_stop_state(turn_id)? {
+        Some(true)=>"⏹ Текущая задача отменена. Можно отправить новый промпт в этом же диалоге. История сохранена; отмена не откатывает уже выполненные действия.".to_string(),
+        Some(false)=>"❔ Остановка текущей задачи запрошена, но подтверждение отмены не получено. Автоматического повтора не будет; нужна сверка /status.".to_string(),
+        None=>format!("Turn {status}: {error:#}"),
+    };
     if let Some(note) = recovery_note {
         message.push_str("\n\n");
         message.push_str(&note);
@@ -781,6 +798,7 @@ impl LiveTurnSink {
             }
         }
         match event {
+            CodexEvent::ProviderCancelled { .. } | CodexEvent::TransportClosed => return Ok(()),
             CodexEvent::TurnEnded => {
                 self.stop_activity().await;
                 return Ok(());

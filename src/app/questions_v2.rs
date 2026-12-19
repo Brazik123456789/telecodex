@@ -248,7 +248,7 @@ pub(super) async fn callback(app: &App, message: &Message, user: i64, data: &str
             let _ = pending.responder.send(UserInputDecision::Cancel);
         }
         if live {
-            app.stop_session(set.key).await?;
+            app.stop_session(set.key, set.owner).await?;
         }
         return Ok(true);
     }

@@ -1201,11 +1201,11 @@ impl App {
                     }
                 }
                 BridgeCommand::Stop => {
-                    if self.stop_session(session_key).await? {
+                    if self.stop_session(session_key, user.tg_user_id).await? {
                         self.send_status(
                             message.chat.id,
                             message.message_thread_id,
-                            "Stop signal sent.",
+                            "Останавливаю текущую задачу. Новый промпт останется в этом диалоге; подтверждение отмены проверяется отдельно.",
                         )
                         .await?;
                     } else {
@@ -1960,6 +1960,15 @@ impl App {
             let Some(worker) = workers.get(&session_key) else {
                 return Ok(false);
             };
+            if worker
+                .cancel
+                .lock()
+                .expect("cancel mutex poisoned")
+                .as_ref()
+                .is_some_and(|token| token.is_cancelled())
+            {
+                return Ok(false);
+            }
             worker.steer.lock().expect("steer mutex poisoned").clone()
         };
         let Some(active) = active else {
@@ -2065,7 +2074,10 @@ impl App {
         Ok(handle)
     }
 
-    async fn stop_session(&self, key: SessionKey) -> Result<bool> {
+    async fn stop_session(&self, key: SessionKey, owner: i64) -> Result<bool> {
+        if !self.shared.store.is_session_owner(key, owner)? {
+            return Ok(false);
+        }
         if self.shared.config.telegram.questions_v2 {
             self.shared.store.revoke_question_sets(key)?;
         }
@@ -2075,6 +2087,14 @@ impl App {
             return Ok(false);
         };
         if let Some(cancel) = handle.cancel.lock().expect("cancel mutex poisoned").clone() {
+            if let Ok(update) = HUMAN_UPDATE_ID.try_with(|id| *id) {
+                if let Err(error) = self.shared.store.record_owner_stop(key, owner, update) {
+                    tracing::warn!(
+                        "owner stop journal unavailable; cancellation remains unqualified: {error:#}"
+                    );
+                }
+            }
+            *handle.steer.lock().expect("steer mutex poisoned") = None;
             cancel.cancel();
             Ok(true)
         } else {
