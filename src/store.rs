@@ -1,5 +1,6 @@
 pub mod activity;
 pub mod groups;
+pub mod owner_stop;
 pub mod question_retention;
 pub mod questions;
 use std::{
@@ -71,6 +72,7 @@ impl Store {
         store.init_question_retention_schema()?;
         store.init_activity_send_schema()?;
         store.init_group_schema()?;
+        store.init_owner_stop_schema()?;
         let stale_cutoff = stale_instance_cutoff();
         store.claim_instance_lock(&stale_cutoff)?;
         store.backfill_question_retention_origin()?;
@@ -932,7 +934,7 @@ impl Store {
              WHERE turn_id=?1 AND status='started' AND instance_id=?4",
             params![
                 turn_id,
-                if status == "completed" {
+                if status == "completed" || status == "cancelled" && tx.query_row("SELECT EXISTS(SELECT 1 FROM owner_stop_intents WHERE turn_id=?1 AND provider_turn IS NOT NULL AND quiesced_at IS NOT NULL)",[turn_id],|r|r.get::<_,bool>(0))? {
                     "settled"
                 } else {
                     "undetermined"
@@ -971,6 +973,13 @@ impl Store {
         let Some((prompt, review_json, status)) = row else {
             return Ok(None);
         };
+        if conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM owner_stop_intents WHERE turn_id=?1)",
+            [turn_id],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(None);
+        }
         if !matches!(status.as_str(), "failed" | "cancelled") {
             return Ok(None);
         }
