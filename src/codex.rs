@@ -1,3 +1,4 @@
+mod completion;
 use crate::{
     config::SearchMode,
     limits::{LimitsSnapshot, default_codex_home},
@@ -195,7 +196,7 @@ impl AsyncWrite for ProxyIo {
 
 enum AppServerTransport {
     Stdio {
-        stdin: ChildStdin,
+        stdin: Option<ChildStdin>,
         stdout_lines: tokio::io::Lines<BufReader<ChildStdout>>,
     },
     Shared(Box<WebSocketStream<ProxyIo>>),
@@ -620,6 +621,8 @@ where
     let mut cancelled = false;
     let mut turn_completed = false;
     let mut assistant_message_completed = false;
+    let mut completion_probe: Option<completion::Probe> = None;
+    let mut completion_probe_allowed = true;
     type PendingInput = Pin<
         Box<
             dyn std::future::Future<
@@ -635,6 +638,20 @@ where
     let mut submitted_inputs = HashSet::new();
     while !turn_completed {
         tokio::select! {
+          _=async{if let Some(probe)=&completion_probe{sleep_until(probe.deadline).await;}}, if completion_probe.is_some() => {
+            let probe=completion_probe.as_mut().expect("guarded probe");
+            if let Some(row)=probe.terminal.clone(){
+                if cancelled || active_turn_id.as_deref()!=Some(&probe.turn){completion_probe=None;}
+                else if !pending_steers.is_empty() || !queued_steers.is_empty(){probe.deadline=Instant::now()+completion::READ_TIMEOUT;let _=on_event(CodexEvent::RuntimeState(RuntimeState::Unknown)).await?;}
+                else{let params=json!({"threadId":thread_id,"turn":row});completion_probe=None;handle_notification("turn/completed",&params,&mut summary,&mut active_turn_id,&mut turn_error,&mut turn_completed,&mut assistant_message_completed,on_event).await?;}
+            }else if cancelled || active_turn_id.as_deref()!=Some(&probe.turn) || !probe.can_read(){
+                completion_probe=None;
+                if !cancelled{let _=on_event(CodexEvent::RuntimeState(RuntimeState::Unknown)).await?;}
+            }else{
+                let request=process.send_request("thread/turns/list",json!({"threadId":thread_id,"cursor":probe.cursor,"limit":completion::PAGE_LIMIT,"sortDirection":"desc","itemsView":"notLoaded"})).await?;
+                probe.sent(request);
+            }
+          }
           Some((id, decision)) = pending_inputs.next(), if !pending_inputs.is_empty() => {
             if open_inputs.remove(&id).is_some() && !cancelled && !cancel.is_cancelled() {
                 match decision {
@@ -682,8 +699,31 @@ where
                         active_turn_id=Some(turn_id.to_string());
                         let _ = on_event(CodexEvent::RuntimeState(RuntimeState::Running)).await?;
                     }
+                } else if completion_probe.as_ref().is_some_and(|probe|probe.request==Some(id)) {
+                    let mut probe=completion_probe.take().expect("matching read response");
+                    if !cancelled && active_turn_id.as_deref()==Some(&probe.turn) {
+                        if error.is_none() {
+                            if let Some(row)=result.as_ref().and_then(|page|completion::selected_turn(&thread_id,&probe.turn,page)) {
+                                match completion::status(row) {
+                                    completion::Status::Completed|completion::Status::Failed|completion::Status::Cancelled=>{
+                                        // Status-only proof: allow in-flight final notifications to drain,
+                                        // without inventing assistant text or accepting later work as complete.
+                                        probe.terminal=Some(row.clone());probe.request=None;probe.deadline=Instant::now()+completion::GRACE;completion_probe=Some(probe);
+                                    },
+                                    completion::Status::InProgress=>{if probe.retry(None){completion_probe=Some(probe);}else{let _=on_event(CodexEvent::RuntimeState(RuntimeState::Unknown)).await?;}},
+                                    completion::Status::Unknown=>{let _=on_event(CodexEvent::RuntimeState(RuntimeState::Unknown)).await?;},
+                                }
+                            }else{
+                                let cursor=result.as_ref().and_then(|page|page.get("nextCursor")).and_then(Value::as_str).map(str::to_string);
+                                if probe.retry(cursor){completion_probe=Some(probe);}else{let _=on_event(CodexEvent::RuntimeState(RuntimeState::Unknown)).await?;}
+                            }
+                        }else{let _=on_event(CodexEvent::RuntimeState(RuntimeState::Unknown)).await?;}
+                    }
                 } else if let Some(pending)=pending_steers.remove(&id) {
-                    let _=pending.response.send(steer_response(&pending.expected_turn_id,result.as_ref(),error.as_ref()));
+                    let outcome=steer_response(&pending.expected_turn_id,result.as_ref(),error.as_ref());
+                    if outcome.is_ok(){completion_probe=None;completion_probe_allowed=true;}
+                    else if matches!(&outcome,Err(CodexSteerError::Undetermined(_))){completion_probe=None;completion_probe_allowed=false;let _=on_event(CodexEvent::RuntimeState(RuntimeState::Unknown)).await?;}
+                    let _=pending.response.send(outcome);
                 } else if interrupt_request_id==Some(id) {
                     if let Some(error)=error {
                         turn_error=Some(format!("turn/interrupt failed: {}",format_rpc_error(&error)));
@@ -693,6 +733,7 @@ where
               }
               RpcMessage::Notification{method,params}=>{
                 if !event_matches_run(&thread_id,active_turn_id.as_deref(),&method,&params,shared_app_server){continue;}
+                if completion::work(&thread_id,active_turn_id.as_deref(),&method,&params){completion_probe=None;completion_probe_allowed=true;}
                 if method == "serverRequest/resolved" {
                     if let Some(id) = params.get("requestId") {
                         let id: NativeRequestId = serde_json::from_value(id.clone())?;
@@ -705,9 +746,14 @@ where
                         }
                     }
                 } else {handle_notification(&method,&params,&mut summary,&mut active_turn_id,&mut turn_error,&mut turn_completed,&mut assistant_message_completed,on_event).await?;}
+                let idle=method=="thread/status/changed"&&params.pointer("/status/type").and_then(Value::as_str)==Some("idle");
+                if !turn_completed && !cancelled && completion_probe_allowed && (idle||method=="turn/completed") {
+                    if let Some(turn)=active_turn_id.as_deref(){completion_probe=Some(completion::Probe::new(turn));completion_probe_allowed=false;}
+                }
               }
               RpcMessage::ServerRequest{id,method,params}=>{
                 if !event_matches_run(&thread_id,active_turn_id.as_deref(),&method,&params,shared_app_server){continue;}
+                completion_probe=None;completion_probe_allowed=true;
                 if method == "item/tool/requestUserInput" {
                     if open_inputs.contains_key(&id) || submitted_inputs.contains(&id) { continue; }
                     let input: UserInputRequest = serde_json::from_value(params)
@@ -965,34 +1011,26 @@ where
             }
         }
         "turn/completed" => {
-            if let Some(turn) = params.get("turn") {
-                summary.terminal_completed = turn.get("status").and_then(Value::as_str)
-                    == Some("completed")
-                    && summary.codex_thread_id.as_deref().is_some_and(|thread| {
-                        params.get("threadId").and_then(Value::as_str) == Some(thread)
-                    })
-                    && active_turn_id.as_deref().is_some_and(|active| {
-                        turn.get("id").and_then(Value::as_str) == Some(active)
-                    });
-                let status = turn
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("completed");
-                if status == "failed" {
-                    *turn_error = Some(
-                        turn.get("error")
-                            .and_then(|e| e.get("message"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("turn failed")
-                            .to_string(),
-                    );
-                } else if status == "interrupted" {
-                    *turn_error = Some("codex turn cancelled".to_string());
-                }
-                *active_turn_id = None;
-                *turn_completed = true;
-                let _ = on_event(CodexEvent::TurnEnded).await?;
+            let Some(status) = summary.codex_thread_id.as_deref().and_then(|thread| {
+                completion::exact_terminal(thread, active_turn_id.as_deref(), params)
+            }) else {
+                return Ok(());
+            };
+            summary.terminal_completed = status == completion::Status::Completed;
+            if status == completion::Status::Failed {
+                *turn_error = Some(
+                    params
+                        .pointer("/turn/error/message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("turn failed")
+                        .to_string(),
+                );
+            } else if status == completion::Status::Cancelled {
+                *turn_error = Some("codex turn cancelled".to_string());
             }
+            *active_turn_id = None;
+            *turn_completed = true;
+            let _ = on_event(CodexEvent::TurnEnded).await?;
         }
         "thread/status/changed" => {
             let status = params.get("status");
@@ -1022,14 +1060,9 @@ where
                 .and_then(|status| status.get("type"))
                 .and_then(Value::as_str)
                 == Some("idle");
-            if is_idle
-                && active_turn_id.is_some()
-                && (*assistant_message_completed || turn_error.is_some())
-            {
-                *active_turn_id = None;
-                *turn_completed = true;
-                let _ = on_event(CodexEvent::TurnEnded).await?;
-            }
+            // Idle is a reconciliation hint, never a terminal outcome or permission
+            // to forget the exact provider turn before its authoritative status.
+            let _ = is_idle;
         }
         "item/agentMessage/delta" => {
             if let Some(delta) = params.get("delta").and_then(Value::as_str) {
@@ -1770,7 +1803,7 @@ impl AppServerProcess {
             }
         } else {
             AppServerTransport::Stdio {
-                stdin,
+                stdin: Some(stdin),
                 stdout_lines: BufReader::new(stdout).lines(),
             }
         };
@@ -1894,6 +1927,9 @@ impl AppServerProcess {
     async fn write_line(&mut self, value: &Value) -> Result<()> {
         match &mut self.transport {
             AppServerTransport::Stdio { stdin, .. } => {
+                let stdin = stdin
+                    .as_mut()
+                    .context("native app-server stdin is closed")?;
                 let mut line = serde_json::to_vec(value)?;
                 line.push(b'\n');
                 stdin
@@ -1912,6 +1948,12 @@ impl AppServerProcess {
         }
     }
     async fn shutdown(mut self) -> Result<String> {
+        if let AppServerTransport::Stdio { stdin, .. } = &mut self.transport {
+            // A private broker shim must observe normal client EOF before the
+            // existing bounded kill fallback; a backend crash is not this signal.
+            stdin.take();
+            let _ = tokio::time::timeout(Duration::from_millis(500), self.child.wait()).await;
+        }
         terminate_child(&mut self.child).await;
         if tokio::time::timeout(Duration::from_secs(2), &mut self.stderr_task)
             .await
@@ -2636,7 +2678,7 @@ while True:
     }
 
     #[tokio::test]
-    async fn completes_turn_when_legacy_thread_goes_idle_after_agent_message() {
+    async fn legacy_idle_keeps_exact_turn_until_authoritative_completion() {
         let mut summary = RunSummary {
             terminal_completed: false,
             codex_thread_id: None,
@@ -2688,8 +2730,9 @@ while True:
         .await
         .expect("handle idle status");
 
-        assert!(turn_completed);
-        assert!(active_turn_id.is_none());
+        assert!(!turn_completed);
+        assert_eq!(active_turn_id.as_deref(), Some("turn-1"));
+        assert!(!summary.terminal_completed);
         assert!(turn_error.is_none());
     }
 
