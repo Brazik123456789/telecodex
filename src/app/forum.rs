@@ -95,6 +95,9 @@ impl App {
         environment: &CodexEnvironmentSummary,
         session: &crate::models::SessionRecord,
     ) -> Result<bool> {
+        if self.shared.store.session_is_shared(session.key)? {
+            return Ok(true);
+        }
         if session.key.thread_id <= 0 {
             return Ok(false);
         }
@@ -319,7 +322,7 @@ impl App {
         }
         let mut alive = Vec::with_capacity(sessions.len());
         for session in sessions {
-            if session.key.thread_id == 0 {
+            if session.key.thread_id == 0 || self.shared.store.session_is_shared(session.key)? {
                 alive.push(session);
                 continue;
             }
@@ -361,7 +364,7 @@ impl App {
         let mut grouped: HashMap<ForumEnvironmentBindingKey, Vec<crate::models::SessionRecord>> =
             HashMap::new();
         for session in sessions {
-            if session.key.thread_id <= 0 {
+            if session.key.thread_id <= 0 || self.shared.store.session_is_shared(session.key)? {
                 root_sessions.push(session);
                 continue;
             }
@@ -417,6 +420,9 @@ impl App {
         binding_key: &ForumEnvironmentBindingKey,
         session: &crate::models::SessionRecord,
     ) -> Result<bool> {
+        if self.shared.store.session_is_shared(session.key)? {
+            return Ok(false);
+        }
         let deleted = match self
             .shared
             .telegram
@@ -546,7 +552,10 @@ impl App {
 
         let cutoff = Utc::now() - chrono::Duration::days(days);
         for session in self.shared.store.list_chat_sessions(chat_id)? {
-            if session.key.thread_id <= 0 || session.busy {
+            if session.key.thread_id <= 0
+                || session.busy
+                || self.shared.store.session_is_shared(session.key)?
+            {
                 continue;
             }
             let updated_at = DateTime::parse_from_rfc3339(&session.updated_at)

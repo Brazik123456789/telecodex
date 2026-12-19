@@ -359,7 +359,7 @@ pub(super) async fn process_turn(
                 )
                 .await;
                 if result.is_ok() {
-                    notify_turn_completion(&shared, session.key, summary.terminal_completed).await;
+                    notify_turn_completion(&shared, session.key, summary.terminal_completed).await?;
                 }
                 result
             }
@@ -375,7 +375,9 @@ pub(super) async fn process_turn(
                     "The saved native thread is unavailable. Its binding and your input are preserved. Recover the native context or explicitly clear this topic to start a new context.".to_string());
                 finish_failed_turn(&shared.store, turn_id, &sink, status, &error, recovery_note)
                     .await?;
-                Err(error)
+                if status=="cancelled" && known_stop.as_deref()==Some("cancelled") && shared.store.session_is_shared(session.key)? {
+                    Ok(())
+                } else {Err(error)}
             }
         }
     }
@@ -651,13 +653,13 @@ async fn notify_turn_completion(
     shared: &Arc<AppShared>,
     session_key: SessionKey,
     confirmed_completed: bool,
-) {
+) -> Result<()> {
     let Some(text) = turn_completion_notification_text(
         &shared.config.telegram.completion_notify_usernames,
         shared.config.telegram.trusted_broker && shared.config.telegram.activity_send_v1,
         confirmed_completed,
     ) else {
-        return;
+        return Ok(());
     };
     let result = shared
         .telegram
@@ -669,7 +671,11 @@ async fn notify_turn_completion(
         .await;
     if let Err(error) = result {
         tracing::warn!("failed to send turn completion notification: {error:#}");
+        if shared.store.session_is_shared(session_key)? {
+            return Err(error);
+        }
     }
+    Ok(())
 }
 
 pub(super) fn turn_completion_notification_text(

@@ -38,6 +38,39 @@ impl App {
         );
         let result = async {
             match c.kind.as_str() {
+                "linkShared" => {
+                    let source = group::scope(
+                        c.params
+                            .source_scope
+                            .as_deref()
+                            .context("source required")?,
+                    )?;
+                    let target = group::scope(
+                        c.params
+                            .target_scope
+                            .as_deref()
+                            .context("target required")?,
+                    )?;
+                    let workers = self.workers.lock().await;
+                    for key in [source, target] {
+                        if let Some(worker) = workers.get(&key) {
+                            anyhow::ensure!(
+                                worker.cancel.lock().unwrap().is_none()
+                                    && worker.steer.lock().unwrap().is_none(),
+                                "scope has active worker"
+                            );
+                        }
+                    }
+                    self.shared.store.link_shared(c, update.update_id)
+                }
+                "sharedStatus" => self.shared.store.shared_status(
+                    c.params.link_id.as_deref().context("link ID required")?,
+                    c.owner_id,
+                ),
+                "sharedSession" => self.shared.store.shared_session(
+                    group::scope(c.params.scope.as_deref().context("scope required")?)?,
+                    c.owner_id,
+                ),
                 "bindGroup" => self.shared.store.group_bind(
                     group::scope(c.params.scope.as_deref().context("scope required")?)?,
                     c.owner_id,
@@ -173,6 +206,9 @@ impl App {
             .store
             .get_session(key)?
             .context("bound group session missing")?;
+        if !self.admit_shared_task(key, author.id).await? {
+            return Ok(());
+        }
         if !self
             .ensure_codex_authenticated(key.chat_id, message.message_thread_id)
             .await?

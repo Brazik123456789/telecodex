@@ -2318,3 +2318,70 @@ async fn catalog_controls_reject_untrusted_owner_and_scope_before_prompt_or_io()
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn linked_missing_topic_keeps_membership_and_disables_base_chat_fallback() {
+    let (mut app, _db) = sample_app();
+    // Even a regression in the pre-HTTP guard can only contact an unused loopback port.
+    Arc::get_mut(&mut app.shared).unwrap().telegram =
+        TelegramClient::new("fixture".into(), "http://127.0.0.1:9".into());
+    let store = &app.shared.store;
+    let source = SessionKey::new(100, None);
+    let target = SessionKey::new(-100, Some(7));
+    store
+        .ensure_session(source, 100, &app.shared.session_defaults)
+        .unwrap();
+    store
+        .attach_session_codex_thread(source, "native-same")
+        .unwrap();
+    let from = store.group_session(source, 100).unwrap();
+    let to = store
+        .group_bind(target, 100, &app.shared.session_defaults)
+        .unwrap();
+    let c=serde_json::from_value(serde_json::json!({"version":1,"requestNonce":Uuid::now_v7(),"ownerId":100,"kind":"linkShared","params":{"linkId":Uuid::now_v7(),"sourceScope":"100:0","targetScope":"-100:7","expectedSessionId":from["sessionId"],"expectedBindingEpoch":from["bindingEpoch"],"expectedTargetSessionId":to["sessionId"],"expectedTargetBindingEpoch":to["bindingEpoch"],"expectedGroupEpoch":to["groupEpoch"],"expectedThreadId":"native-same","expectedCwd":from["cwd"]}})).unwrap();
+    store.link_shared(&c, 0).unwrap();
+    let error = anyhow::Error::new(TelegramError {
+        status: reqwest::StatusCode::BAD_REQUEST,
+        description: "Bad Request: message thread not found".into(),
+        retry_after: None,
+    });
+    let result = app
+        .retry_status_without_missing_thread(-100, Some(7), "private output", &error)
+        .await
+        .unwrap_err();
+    assert!(result.to_string().contains("address preserved"));
+    let help = CommandHelp {
+        text: "output".into(),
+        quick_commands: vec![],
+    };
+    let result = app
+        .retry_help_without_missing_thread(-100, Some(7), &help, None, &error)
+        .await
+        .unwrap_err();
+    assert!(result.to_string().contains("address preserved"));
+    let session = store.get_session(target).unwrap().unwrap();
+    let environment = CodexEnvironmentSummary {
+        cwd: PathBuf::from("/wrong"),
+        name: "automatic".into(),
+        latest_thread_id: Some("other".into()),
+        updated_at: "now".into(),
+    };
+    assert!(
+        app.sync_environment_topic_metadata(-100, &environment, &session)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .get_session(target)
+            .unwrap()
+            .unwrap()
+            .codex_thread_id
+            .as_deref(),
+        Some("native-same")
+    );
+    assert_eq!(
+        store.shared_session(source, 100).unwrap()["laneStatus"],
+        "idle"
+    );
+}

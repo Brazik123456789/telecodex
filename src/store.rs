@@ -3,6 +3,7 @@ pub mod groups;
 pub mod owner_stop;
 pub mod question_retention;
 pub mod questions;
+pub mod shared_dialogs;
 use std::{
     io,
     path::{Path, PathBuf},
@@ -72,9 +73,11 @@ impl Store {
         store.init_question_retention_schema()?;
         store.init_activity_send_schema()?;
         store.init_group_schema()?;
+        store.init_shared_dialog_schema()?;
         store.init_owner_stop_schema()?;
         let stale_cutoff = stale_instance_cutoff();
         store.claim_instance_lock(&stale_cutoff)?;
+        store.recover_shared_dialogs()?;
         store.backfill_question_retention_origin()?;
         store.recover_activity_send_ops()?;
         // A restart does not authorize replaying a partially dispatched turn.
