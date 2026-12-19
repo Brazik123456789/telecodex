@@ -592,4 +592,47 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn linked_question_revoke_is_atomic_and_legacy_generation_is_preserved() {
+        for linked in [false, true] {
+            let (_tmp, store, c, source, _target) = fixture();
+            if linked {
+                store.link_shared(&c, 0).unwrap();
+            }
+            let epochs = || {
+                store.conn.lock().unwrap().query_row("SELECT manual_generation,question_epoch FROM sessions WHERE chat_id=100 AND thread_id=0",[],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?))).unwrap()
+            };
+            let before = epochs();
+            store.revoke_question_sets(source).unwrap();
+            assert_eq!(
+                epochs(),
+                if linked {
+                    (before.0, before.1 + 1)
+                } else {
+                    (before.0 + 1, before.1)
+                }
+            );
+            input(&store, 1, source);
+            let t = turn(&store, 1, source);
+            let sid = store.get_session(source).unwrap().unwrap().id;
+            store.conn.lock().unwrap().execute("INSERT INTO question_sets_v2(token,chat_id,topic_id,owner_id,local_turn,session_id,binding_epoch,request_id,request_json,revoked) VALUES('pending',100,0,100,?1,?2,1,'r','{}',0)",params![t,sid]).unwrap();
+            store.conn.lock().unwrap().execute_batch("CREATE TRIGGER reject_revoke BEFORE UPDATE OF revoked ON question_sets_v2 BEGIN SELECT RAISE(ABORT,'synthetic revoke failure'); END;").unwrap();
+            let before_failure = epochs();
+            assert!(store.revoke_question_sets(source).is_err());
+            assert_eq!(epochs(), before_failure);
+            assert_eq!(
+                store
+                    .conn
+                    .lock()
+                    .unwrap()
+                    .query_row(
+                        "SELECT revoked FROM question_sets_v2 WHERE token='pending'",
+                        [],
+                        |r| r.get::<_, i64>(0)
+                    )
+                    .unwrap(),
+                0
+            );
+        }
+    }
 }
