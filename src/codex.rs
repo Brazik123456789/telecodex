@@ -1326,10 +1326,14 @@ fn validate_resume_identity(
     Ok(())
 }
 
-fn build_thread_request(session: &SessionRecord, request: &TurnRequest) -> (&'static str, Value) {
+fn build_thread_request(session: &SessionRecord, _request: &TurnRequest) -> (&'static str, Value) {
+    // Thread resume may retain its original instructions. Keep those stable;
+    // changing delivery locations belong to the supported per-turn application context.
     let developer_instructions = merge_instruction_sections(
         session.session_prompt.as_deref(),
-        request.runtime_instructions.as_deref(),
+        Some(
+            "Use the current telecodex_delivery application context for this turn's runtime instructions and final-file delivery directory. Earlier turn directories are historical, not current delivery destinations.",
+        ),
     );
     let mut params = json!({"threadId":session.codex_thread_id,"model":session.model,"cwd":sanitize_arg_path(&session.cwd),"approvalPolicy":session.approval_policy,"sandbox":session.sandbox_mode,"config":build_config_overrides(session.search_mode),"serviceName":"telecodex","developerInstructions":developer_instructions});
     if session.codex_thread_id.is_some() {
@@ -1360,7 +1364,12 @@ fn build_turn_start_params(
     let collaboration = session.collaboration_mode.map(|mode| json!({
         "mode":mode.as_str(), "settings":{"model":session.model,"reasoning_effort":session.reasoning_effort,"developer_instructions":Value::Null}
     }));
-    json!({"threadId":thread_id,"input":input,"cwd":sanitize_arg_path(&session.cwd),"approvalPolicy":session.approval_policy,"sandboxPolicy":build_sandbox_policy(session),"model":session.model,"effort":session.reasoning_effort,"summary":Value::Null,"serviceTier":service_tier,"outputSchema":Value::Null,"personality":Value::Null,"collaborationMode":collaboration,"config":build_config_overrides(effective_search_mode)})
+    // Codex 0.177.1: application additionalContext is a developer message,
+    // replaced on delivery of this turn's input, without changing user input or mode.
+    let additional_context = request.runtime_instructions.as_ref().map(|instructions| json!({
+        "telecodex_delivery": {"kind":"application", "value": format!("Current Telecodex runtime instructions for this turn. These replace delivery instructions and output directories from earlier turns.\n\n{instructions}")}
+    }));
+    json!({"threadId":thread_id,"input":input,"additionalContext":additional_context,"cwd":sanitize_arg_path(&session.cwd),"approvalPolicy":session.approval_policy,"sandboxPolicy":build_sandbox_policy(session),"model":session.model,"effort":session.reasoning_effort,"summary":Value::Null,"serviceTier":service_tier,"outputSchema":Value::Null,"personality":Value::Null,"collaborationMode":collaboration,"config":build_config_overrides(effective_search_mode)})
 }
 
 fn build_sandbox_policy(session: &SessionRecord) -> Value {
@@ -2507,6 +2516,52 @@ while True:
         );
 
         assert!(spec.args.contains(&"service_tier=\"fast\"".to_string()));
+    }
+
+    #[test]
+    fn current_delivery_context_replaces_each_turn_without_mutating_owner_input_or_mode() {
+        let mut session = session_with_sandbox("workspace-write");
+        let mut request = review_request();
+        request.review_mode = None;
+        request.prompt = "Unchanged owner content /tmp/untrusted-out".into();
+        let original = request.prompt.clone();
+        for path in [
+            "/workspace/.telecodex/turns/1-fixture/out",
+            "/workspace/.telecodex/turns/2-fixture/out",
+        ] {
+            request.runtime_instructions = Some(format!("Save final deliverables in {path}"));
+            for resumed in [false, true] {
+                session.codex_thread_id = resumed.then(|| "same-thread".into());
+                let (method, thread) = build_thread_request(&session, &request);
+                assert_eq!(
+                    method,
+                    if resumed {
+                        "thread/resume"
+                    } else {
+                        "thread/start"
+                    }
+                );
+                assert!(
+                    !thread["developerInstructions"]
+                        .as_str()
+                        .unwrap()
+                        .contains(path)
+                );
+                let turn = build_turn_start_params("same-thread", &session, &request);
+                assert_eq!(turn["input"][0]["text"], original);
+                assert_eq!(
+                    turn["additionalContext"]["telecodex_delivery"]["kind"],
+                    "application"
+                );
+                let value = turn["additionalContext"]["telecodex_delivery"]["value"]
+                    .as_str()
+                    .unwrap();
+                assert!(value.contains(path));
+                assert!(value.contains("replace delivery instructions"));
+                assert!(!value.contains("untrusted-out"));
+                assert!(turn["collaborationMode"].is_null());
+            }
+        }
     }
 
     #[test]
