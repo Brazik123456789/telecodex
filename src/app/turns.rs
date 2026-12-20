@@ -37,12 +37,31 @@ pub(super) async fn process_turn(
             bail!("late question dispatch held: binding, stop or uncertainty");
         }
     }
-    let session = resolve_session_codex_binding_from_history(&shared, session)?;
+    let mut session = resolve_session_codex_binding_from_history(&shared, session)?;
     let withdrawal = shared.store.owner_stop_note(session.id)?;
-    shared.store.set_session_busy(session.key, true)?;
-    let turn_id = shared
-        .store
-        .record_turn_started(session.id, &queued.request)?;
+    if !shared.config.telegram.dialog_control_v1 {
+        shared.store.set_session_busy(session.key, true)?;
+    }
+    let turn_id = if shared.config.telegram.dialog_control_v1 {
+        let parent = queued
+            .question_origin
+            .as_ref()
+            .map(|token| {
+                shared
+                    .store
+                    .question_set(token)?
+                    .map(|set| set.local_turn)
+                    .context("question origin missing")
+            })
+            .transpose()?;
+        shared
+            .store
+            .start_turn_with_settings(&mut session, &queued.request, parent)?
+    } else {
+        shared
+            .store
+            .record_turn_started(session.id, &queued.request)?
+    };
     if let Some(update_id) = queued.update_id {
         shared.store.link_update_turn(update_id, turn_id)?;
         shared.store.link_group_turn_authority(update_id, turn_id)?;

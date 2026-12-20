@@ -98,7 +98,7 @@ mod tests {
                 None,
                 "2026-12-18T12:00:00Z",
                 home.path(),
-                &[app.shared.session_defaults.cwd.clone()]
+                std::slice::from_ref(&app.shared.session_defaults.cwd)
             )
             .unwrap(),
             "Kroko координатор"

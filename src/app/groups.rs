@@ -18,7 +18,8 @@ impl App {
         );
         c.validate()?;
         anyhow::ensure!(
-            update.message.is_none()
+            update.brazikai_dialog_control.is_none()
+                && update.message.is_none()
                 && update.callback_query.is_none()
                 && update.brazikai_batch.is_none()
                 && update.brazikai_question_reply.is_none()
@@ -166,7 +167,8 @@ impl App {
             .context("group authority missing")?;
         let key = authority.validate()?;
         anyhow::ensure!(
-            update.callback_query.is_none()
+            update.brazikai_dialog_control.is_none()
+                && update.callback_query.is_none()
                 && update.brazikai_question_reply.is_none()
                 && update.brazikai_conversation_control.is_none()
                 && update.brazikai_group_control.is_none()

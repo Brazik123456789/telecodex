@@ -99,6 +99,7 @@ fn sample_config(db_path: PathBuf, default_cwd: PathBuf) -> Config {
             prepared_material_steer_v1: false,
             group_material_v1: false,
             group_control_v1: false,
+            dialog_control_v1: false,
             bot_token: Some("test-token".to_string()),
             bot_token_env: None,
             bot_token_file: None,
@@ -917,7 +918,7 @@ fn format_session_status_marks_unbound_codex_session() {
         title: Some("Codex chat".to_string()),
     };
 
-    let status = format_session_status(&session, &chat);
+    let status = format_session_status(&session, &chat, false);
 
     assert!(status.contains("**Current Telegram session:** Water meter"));
     assert!(status.contains("- codex session title: unbound"));
@@ -954,7 +955,7 @@ fn format_session_status_marks_fresh_codex_session() {
         title: Some("Codex chat".to_string()),
     };
 
-    let status = format_session_status(&session, &chat);
+    let status = format_session_status(&session, &chat, false);
 
     assert!(status.contains("- codex session title: fresh"));
 }

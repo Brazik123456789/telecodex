@@ -130,6 +130,7 @@ impl Store {
             let held:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM incoming_updates WHERE update_id!=?3 AND status IN ('received','processing','queued','steering','answering','started','undetermined','question_saved') AND COALESCE(json_extract(payload_json,'$.message.chat.id'),json_extract(payload_json,'$.callback_query.message.chat.id'))=?1 AND COALESCE(json_extract(payload_json,'$.message.message_thread_id'),json_extract(payload_json,'$.callback_query.message.message_thread_id'),0)=?2) OR EXISTS(SELECT 1 FROM turns WHERE session_id=?4 AND status='running') OR EXISTS(SELECT 1 FROM question_sets_v2 q JOIN question_items_v2 i ON i.token=q.token WHERE q.session_id=?4 AND q.revoked=0 AND i.answer IS NULL) OR EXISTS(SELECT 1 FROM group_closed_scopes WHERE chat_id=?1 AND thread_id=?2) OR EXISTS(SELECT 1 FROM owner_stop_intents WHERE session_id=?4 AND (provider_turn IS NULL OR quiesced_at IS NULL))",params![key.chat_id,key.thread_id,update_id,session],|r|r.get(0))?;
             anyhow::ensure!(!held, "scope has pending, closed or unknown work");
         }
+        let source_settings = Self::settings_for_session(&tx, sid)?;
         // Only this qualified transaction can introduce the second membership.
         tx.execute("UPDATE sessions SET codex_thread_id=?2,force_fresh_thread=0,manual_generation=manual_generation+1,question_epoch=question_epoch+1,model=(SELECT model FROM sessions WHERE id=?3),reasoning_effort=(SELECT reasoning_effort FROM sessions WHERE id=?3),session_prompt=(SELECT session_prompt FROM sessions WHERE id=?3),sandbox_mode=(SELECT sandbox_mode FROM sessions WHERE id=?3),approval_policy=(SELECT approval_policy FROM sessions WHERE id=?3),search_mode=(SELECT search_mode FROM sessions WHERE id=?3),add_dirs_json=(SELECT add_dirs_json FROM sessions WHERE id=?3),service_tier=(SELECT service_tier FROM sessions WHERE id=?3),collaboration_mode=(SELECT collaboration_mode FROM sessions WHERE id=?3) WHERE id=?1",params![tid,thread,sid])?;
         tx.execute(
@@ -138,6 +139,7 @@ impl Store {
         )?;
         let receipt = json!({"status":"linked","linkId":id,"ownerId":owner,"sourceScope":p.source_scope,"targetScope":p.target_scope,"sourceSessionId":sid,"targetSessionId":tid,"sourceBindingEpoch":epoch,"targetBindingEpoch":tepoch+1,"groupEpoch":group_epoch+1,"threadId":thread,"cwd":cwd});
         tx.execute("INSERT INTO shared_dialog_links(link_id,request,receipt,source_scope,target_scope,source_session_id,target_session_id,owner_id,thread_id,cwd) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![id,identity,serde_json::to_string(&receipt)?,p.source_scope,p.target_scope,sid,tid,owner,thread,cwd])?;
+        Self::share_settings(&tx, sid, tid, &source_settings)?;
         tx.commit()?;
         Ok(receipt)
     }

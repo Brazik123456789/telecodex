@@ -24,7 +24,7 @@ def wait(predicate, detail=lambda: '', seconds=12):
     raise AssertionError('shared-dialog fixture timeout: ' + str(detail()))
 
 
-def main(binary):
+def main(binary, dialog_controls=False):
     with tempfile.TemporaryDirectory(prefix='native-shared-dialog-') as name:
         root = pathlib.Path(name)
         dbpath = root / 'state.sqlite'
@@ -55,7 +55,8 @@ for line in sys.stdin:
  if rid is None:continue
  result={}
  if method in ('thread/start','thread/resume'):result={'thread':{'id':thread}}
- if method=='model/list':result={'data':[{'id':'synthetic-model','isDefault':True}]}
+ if method=='model/list':result={'data':[{'id':'synthetic-model','isDefault':True},{'id':'alternate-model'}]}
+ if method=='account/rateLimits/read':result={'rateLimits':{'primary':{'usedPercent':12,'windowDurationMins':300,'resetsAt':1900000000},'credits':{'private':'secret'},'planType':'private-plan'}}
  if method=='turn/start':
   text=p['input'][0]['text'];label=next((x for x in ['initial','private-active','group-active','private-again'] if x in text),'group-active')
   turn='turn-'+label
@@ -84,7 +85,7 @@ for line in sys.stdin:
                         updates.clear()
                     if not result:
                         threading.Event().wait(.04)
-                elif method == 'brazikaiGroupResult':
+                elif method in ('brazikaiGroupResult', 'brazikaiDialogResult'):
                     with lock:
                         controls[payload['requestNonce']] = payload
                 elif method in ('sendMessage', 'editMessageText'):
@@ -123,6 +124,7 @@ trusted_broker=true
 prepared_material_steer_v1=true
 group_material_v1=true
 group_control_v1=true
+dialog_control_v1={str(dialog_controls).lower()}
 show_unfinished_messages=false
 [codex]
 binary="{fake}"
@@ -169,6 +171,18 @@ import_desktop_history=false
                     'ownerId': 100, 'kind': kind, 'params': params}})
             return wait(lambda: controls.get(nonce), lambda: query('SELECT update_id,status FROM incoming_updates'))
 
+        def dialog(kind, scope='-100:7', actor=200, params=None, envelope=None):
+            chat, topic = map(int, scope.split(':'))
+            row = query("SELECT s.id,s.manual_generation,COALESCE(g.binding_epoch,0),s.codex_thread_id,s.cwd FROM sessions s LEFT JOIN group_bindings g ON g.session_id=s.id WHERE s.chat_id=? AND s.thread_id=?", (chat,topic))[0]
+            now = int(time.time()*1000)
+            request = envelope or {'version':1, 'requestNonce':str(uuid.uuid4()), 'ownerId':100, 'actorId':actor, 'scope':scope,
+                'sessionId':row[0], 'bindingEpoch':row[1], 'groupEpoch':row[2], 'threadId':row[3], 'cwd':row[4],
+                'source':{'realUpdateId':counter+1000, 'sourceReceipt':str(uuid.uuid4()), 'membershipRevision':1, 'receivedAt':now, 'expiresAt':now+60000},
+                'kind':kind, 'params':params or {}}
+            submit({'brazikai_dialog_control':request})
+            response = wait(lambda: controls.get(request['requestNonce']), lambda: query('SELECT update_id,status FROM incoming_updates'))
+            return response, request
+
         def status(id, value):
             return query('SELECT status FROM incoming_updates WHERE update_id=?', (id,)) == [(value,)]
 
@@ -180,6 +194,23 @@ import_desktop_history=false
                      'scope': '-100:7', 'bindingEpoch': epoch, 'policyVersion': 1, 'materialReceipt': receipt}}, label
 
         try:
+            # Opted-in controls can configure an empty session without sharing null threads.
+            if dialog_controls:
+                created = submit({'message':message('/pwd')})
+                wait(lambda: status(created,'handled'))
+                first_settings, _ = dialog('readSettings','100:0',100)
+                assert first_settings['result']['threadId'] is None
+                initial_model, _ = dialog('setModel','100:0',100,{'expectedRevision':0,'value':'synthetic-model'})
+                initial_effort, _ = dialog('setEffort','100:0',100,{'expectedRevision':1,'value':'low'})
+                initial_settings_id = initial_effort['result']['settingsId']
+                models, original = dialog('readModels','100:0',100)
+                before = len(rpc())
+                replay, _ = dialog('readModels','100:0',100,envelope=original)
+                assert replay == models and len(rpc()) == before, 'full read result replay started RPC'
+                limits, _ = dialog('readLimits','100:0',100)
+                assert limits['result']['limits']['primary']['usedPercent'] == 12
+                assert 'private-plan' not in json.dumps(limits) and 'secret' not in json.dumps(limits)
+                assert not [r for r in rpc() if r.get('method') in ('thread/start','thread/resume','turn/start')]
             # Establish the existing native history through the real private ingress.
             (root / 'ack-initial').touch()
             (root / 'finish-initial').touch()
@@ -197,9 +228,32 @@ import_desktop_history=false
             assert control('linkShared', params)['result'] == receipt
             assert control('sharedStatus', {'linkId': link_id})['result'] == receipt
             epoch = receipt['groupEpoch']
+            if dialog_controls:
+                owner, _ = dialog('readSettings','100:0',100)
+                member, _ = dialog('readSettings')
+                assert owner['result']['settingsId'] == member['result']['settingsId'] == initial_settings_id
+                assert member['result']['revision'] == 2 and owner['result']['digest'] == member['result']['digest']
+                assert query('SELECT model,reasoning_effort FROM sessions ORDER BY id') == [(None,None),(None,None)]
             # Delay provider ACK. Opposite-address work must never reach steer or queue.
             active = submit({'message': message('private-active')})
             wait(lambda: (root / 'seen-private-active').exists())
+            if dialog_controls:
+                frozen = query('SELECT snapshot_json,digest FROM turn_settings ORDER BY turn_id DESC LIMIT 1')[0]
+                snapshot = json.loads(frozen[0]); assert snapshot['revision'] == 2
+                changed, stale_request = dialog('setModel',params={'expectedRevision':2,'value':'alternate-model'})
+                assert changed['result']['revision'] == 3
+                changed_effort, _ = dialog('setEffort',params={'expectedRevision':3,'value':'high'})
+                assert changed_effort['result']['revision'] == 4
+                assert query('SELECT snapshot_json,digest FROM turn_settings ORDER BY turn_id DESC LIMIT 1')[0] == frozen
+                stale_request['requestNonce'] = str(uuid.uuid4()); stale_request['source']['sourceReceipt'] = str(uuid.uuid4())
+                denied, _ = dialog('setModel',envelope=stale_request)
+                assert 'error' in denied
+                before = query('SELECT revision,model,effort FROM dialog_settings')
+                denied, _ = dialog('setModel',params={'expectedRevision':4,'value':'not-in-catalog'})
+                assert 'error' in denied and query('SELECT revision,model,effort FROM dialog_settings') == before
+                foreign = dict(stale_request); foreign['requestNonce']=str(uuid.uuid4()); foreign['bindingEpoch'] += 1
+                denied,_ = dialog('setModel',envelope=foreign); assert 'error' in denied
+                assert not query('SELECT * FROM users WHERE tg_user_id=200')
             rejected, _ = group_input('group-preack', epoch)
             rejected_id = submit(rejected)
             wait(lambda: status(rejected_id, 'handled'))
@@ -226,6 +280,15 @@ import_desktop_history=false
             group, _ = group_input('group-active', epoch)
             gid = submit(group)
             wait(lambda: status(gid, 'settled'), lambda: (query('SELECT update_id,status FROM incoming_updates'), rpc()))
+            if dialog_controls:
+                for command in ['/model synthetic-model','/think medium']:
+                    cid=submit({'message':message(command)})
+                    wait(lambda:status(cid,'handled'),lambda:query('SELECT update_id,status FROM incoming_updates'))
+                owner, _=dialog('readSettings','100:0',100)
+                member, _=dialog('readSettings')
+                assert owner['result']['revision']==member['result']['revision']==6
+                assert owner['result']['digest']==member['result']['digest']
+                assert member['result']['model']=='synthetic-model' and member['result']['effort']=='medium'
             (root / 'ack-private-again').touch()
             (root / 'finish-private-again').touch()
             last = submit({'message': message('private-again')})
@@ -237,16 +300,30 @@ import_desktop_history=false
             for label, chat, topic in [('private-active', 100, 0), ('group-active', -100, 7), ('private-again', 100, 0)]:
                 sent = [p for method, p in calls if method in ('sendMessage', 'editMessageText') and 'final/' + label in html.unescape(p.get('text', ''))]
                 assert sent and all(p['chat_id'] == chat and p.get('message_thread_id', 0) == topic for p in sent), (label, sent)
-            for command in ['/new', '/cd /other', '/model other', '/clear', '/attach other', '/unlink', '/transfer', '/rebind']:
+            if dialog_controls:
+                assert [(r['params']['model'],r['params']['effort']) for r in starts] == [('synthetic-model','low'),('synthetic-model','low'),('alternate-model','high'),('synthetic-model','medium')]
+                assert query('SELECT model,reasoning_effort FROM sessions ORDER BY id') == [(None,None),(None,None)]
+                assert query('SELECT count(*) FROM turn_settings') == [(4,)]
+            for command in ['/new', '/cd /other', '/clear', '/attach other', '/unlink', '/transfer', '/rebind'] + ([] if dialog_controls else ['/model other']):
                 before = query('SELECT id,codex_thread_id,cwd,model FROM sessions ORDER BY id')
                 cid = submit({'message': message(command)})
                 wait(lambda: status(cid, 'handled'))
                 assert query('SELECT id,codex_thread_id,cwd,model FROM sessions ORDER BY id') == before
             assert 'error' in control('newGroup', {'scope': '-100:7'})
             assert control('sharedSession', {'scope': '100:0'})['result']['laneStatus'] == 'idle'
-            print(json.dumps({'scenario': 'shared_dialog_native_io', 'same_thread_private_group_private': True,
+            if not dialog_controls:
+                current=control('session',{'scope':'-100:7'})['result']
+                now=int(time.time()*1000)
+                denied=submit({'brazikai_dialog_control':{'version':1,'requestNonce':str(uuid.uuid4()),'ownerId':100,'actorId':200,'scope':'-100:7',
+                    'sessionId':current['sessionId'],'bindingEpoch':current['bindingEpoch'],'groupEpoch':current['groupEpoch'],'threadId':current['threadId'],'cwd':current['cwd'],
+                    'source':{'realUpdateId':counter+1000,'sourceReceipt':str(uuid.uuid4()),'membershipRevision':1,'receivedAt':now,'expiresAt':now+60000},'kind':'setEffort','params':{'expectedRevision':0,'value':'high'}}})
+                wait(lambda:status(denied,'undetermined'))
+                assert query('SELECT count(*) FROM dialog_settings') == [(0,)]
+                assert query('SELECT count(*) FROM dialog_control_receipts') == [(0,)]
+                assert len([r for r in rpc() if r.get('method')=='turn/start']) == 4
+            print(json.dumps({'scenario': 'dialog_controls_native_io' if dialog_controls else 'shared_dialog_native_io', 'same_thread_private_group_private': True,
                               'pre_ack_and_terminal_opposite_busy': True, 'same_address_steer': True,
-                              'addressed_outputs': True, 'linked_controls_rejected': True, 'provider_turns': len(starts)}), flush=True)
+                              'addressed_outputs': True, 'linked_controls_rejected': True, 'dialog_controls':dialog_controls, 'provider_turns': len(starts)}), flush=True)
         finally:
             final_release.set()
             for label in ['initial', 'private-active', 'group-active', 'private-again']:
@@ -265,4 +342,4 @@ import_desktop_history=false
 
 
 if __name__ == '__main__':
-    main(str(pathlib.Path(sys.argv[1]).resolve()))
+    main(str(pathlib.Path(sys.argv[1]).resolve()), '--dialog-controls' in sys.argv[2:])
