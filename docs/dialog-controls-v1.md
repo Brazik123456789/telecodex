@@ -84,8 +84,11 @@ UNKNOWN, lane, pending question, protective pause, review budget или caseKey.
 `dialog_settings_members(session_id PK,binding_epoch,thread_id,cwd,owner_id,settings_id)`
 связывает overlay с exact binding. Пустые sessions не объединяются по owner/cwd.
 Первый automatic native thread binding сохраняет settings identity/revision и
-переводит membership на assigned thread/epoch атомарно. Explicit manual
-rebind/new не наследует stale membership. Qualified shared link сохраняет
+переводит membership на assigned thread/epoch атомарно. Qualified exclusive
+transfer SAME session/thread/history сохраняет settings identity/revision/model/effort
+в той же transaction при смене адреса/epoch; stale destination membership удаляется,
+исторические settings/receipts сохраняются. Exact retry не перезаписывает последующие
+настройки. Explicit manual rebind/new не наследует stale membership. Qualified shared link сохраняет
 source settings identity/revision в обоих membership; shared owner private/group
 views и existing owner model/think controls используют тот же overlay.
 
@@ -134,6 +137,7 @@ cargo clippy --locked --no-default-features --all-targets -- -D warnings
 cargo build --locked --no-default-features
 python3 tests/shared_dialog_io.py /absolute/path/to/telecodex
 python3 tests/shared_dialog_io.py /absolute/path/to/telecodex --dialog-controls
+python3 tests/shared_dialog_io.py /absolute/path/to/telecodex --exclusive-transfer
 ```
 
 SQLite проверяет strict enums/fields/expiry, CAS rollback/replay, stale binding,
@@ -145,3 +149,10 @@ settings, смена до ACK без изменения active snapshot, нов�
 turn, same-address steer, существующие owner commands, output адреса и defaultOFF.
 Новые BAI signed sidecar/reviewV2 и owner/member Telegram acceptance остаются
 отдельными обязательными paired checks.
+
+Дополнительный `--exclusive-transfer` journey проверяет owner typed перенос
+SAME session/thread/history: settings identity/revision/model/effort сохраняются,
+заменённый пустой target теряет только stale membership, поздние controls обоих
+прежних адресов отклоняются, следующий group turn использует прежние settings,
+а exact transfer retry сохраняет последующую смену effort. SQLite дополнительно
+проверяет rollback всей операции, title provenance, restart и reset при explicit new/rebind.

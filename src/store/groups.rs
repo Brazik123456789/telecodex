@@ -192,6 +192,7 @@ impl Store {
             let busy:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM turns t JOIN sessions s ON s.id=t.session_id WHERE s.chat_id=?1 AND s.thread_id=?2 AND t.status='running')",params![key.chat_id,key.thread_id],|r|r.get(0))?;
             anyhow::ensure!(!busy, "scope has active turn");
         }
+        let source_settings = Self::settings_for_session(&tx, session)?;
         let destination:Option<(i64,i64,bool,Option<String>,String)>=tx.query_row("SELECT id,creator_user_id,busy,codex_thread_id,cwd FROM sessions WHERE chat_id=?1 AND thread_id=?2",params![target.chat_id,target.thread_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
         if let Some((dest, destowner, busy, current, destcwd)) = destination {
             anyhow::ensure!(
@@ -205,6 +206,11 @@ impl Store {
             )?;
             anyhow::ensure!(!history, "destination has history");
             tx.execute("DELETE FROM group_bindings WHERE session_id=?1", [dest])?;
+            // Remove only the replaced slot's membership; settings/receipts remain audit history.
+            tx.execute(
+                "DELETE FROM dialog_settings_members WHERE session_id=?1",
+                [dest],
+            )?;
             tx.execute("DELETE FROM sessions WHERE id=?1", [dest])?;
         }
         let closed: bool = tx.query_row(
@@ -238,6 +244,7 @@ impl Store {
             "INSERT INTO group_bindings VALUES(?1,?2,?3,?4,?5)",
             params![target.chat_id, target.thread_id, session, owner, epoch + 1],
         )?;
+        Self::transfer_settings(&tx, session, &source_settings)?;
         let receipt = json!({"transferId":id,"status":"moved","sessionId":session,"threadId":thread,"sourceScope":p.source_scope,"targetScope":p.target_scope,"bindingEpoch":epoch+1,"ownerId":owner});
         tx.execute(
             "INSERT INTO group_transfers VALUES(?1,?2,?3)",

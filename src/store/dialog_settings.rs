@@ -105,6 +105,21 @@ impl Store {
         }
         Ok(())
     }
+    /// Only the qualified exclusive transfer may carry settings across an address/epoch move.
+    /// Manual new/rebind paths deliberately retain the ordinary exact-binding reset behavior.
+    pub(super) fn transfer_settings(conn: &Connection, session: i64, prior: &Value) -> Result<()> {
+        let (_, mut binding) = identity(conn, session)?;
+        anyhow::ensure!(
+            binding["sessionId"] == prior["sessionId"]
+                && binding["ownerId"] == prior["ownerId"]
+                && binding["threadId"] == prior["threadId"]
+                && !prior["threadId"].is_null()
+                && binding["cwd"] == prior["cwd"],
+            "transferred settings identity changed"
+        );
+        binding["settingsId"] = prior["settingsId"].clone();
+        save_member(conn, &binding)
+    }
     pub(super) fn settings_for_session(conn: &Connection, session: i64) -> Result<Value> {
         settings(conn, session)
     }
@@ -482,6 +497,178 @@ mod tests {
             .unwrap();
         assert_eq!(reread, saved);
     }
+    #[test]
+    fn exclusive_transfer_preserves_settings_transactionally_and_rejects_late_source_controls() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let store = Store::open(tmp.path(), &[100], &defaults()).unwrap();
+        let source = SessionKey::new(100, None);
+        let target = SessionKey::new(-100, Some(7));
+        store.ensure_session(source, 100, &defaults()).unwrap();
+        store
+            .set_session_model(source, Some("legacy-model"))
+            .unwrap();
+        store
+            .attach_session_codex_thread(source, "native-transfer")
+            .unwrap();
+        store.configure_dialog_settings(true).unwrap();
+        store
+            .set_session_model(source, Some("synthetic-model"))
+            .unwrap();
+        store
+            .set_session_reasoning_effort(source, Some("low"))
+            .unwrap();
+        let mut original = store.get_session(source).unwrap().unwrap();
+        let turn = store
+            .start_turn_with_settings(&mut original, &request(source), None)
+            .unwrap();
+        store.record_turn_finished(turn, "completed", None).unwrap();
+        store.set_session_busy(source, false).unwrap();
+        store
+            .set_explicit_session_title(source, "Source title")
+            .unwrap();
+        store
+            .save_bot_state("session_title_created:100:0", "2026-12-18T00:00:00Z")
+            .unwrap();
+        let destination = store.group_bind(target, 100, &defaults()).unwrap();
+        store
+            .set_session_model(target, Some("stale-destination-model"))
+            .unwrap();
+        store
+            .set_explicit_session_title(target, "Stale destination title")
+            .unwrap();
+        let before = store.dialog_settings(source).unwrap();
+        let destination_before = store.dialog_settings(target).unwrap();
+        let late_source = control(&store, source, 100, Kind::SetEffort, json!("high"));
+        let late_target = control(&store, target, 200, Kind::SetEffort, json!("high"));
+        let transfer: crate::group::Control = serde_json::from_value(json!({"version":1,"requestNonce":Uuid::now_v7(),"ownerId":100,"kind":"transfer","params":{"transferId":Uuid::now_v7(),"sourceScope":"100:0","targetScope":"-100:7","expectedSessionId":original.id,"expectedBindingEpoch":before["bindingEpoch"]}})).unwrap();
+        let saved: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT snapshot_json FROM turn_settings WHERE turn_id=?1",
+                [turn],
+                |r| r.get(0),
+            )
+            .unwrap();
+        store.conn.lock().unwrap().execute_batch("CREATE TRIGGER reject_transfer BEFORE INSERT ON group_transfers BEGIN SELECT RAISE(ABORT,'rollback fixture'); END;").unwrap();
+        assert!(store.group_transfer(&transfer, 0).is_err());
+        assert_eq!(store.dialog_settings(source).unwrap(), before);
+        assert_eq!(store.dialog_settings(target).unwrap(), destination_before);
+        assert_eq!(
+            store.explicit_session_title(target).unwrap().as_deref(),
+            Some("Stale destination title")
+        );
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER reject_transfer")
+            .unwrap();
+        let receipt = store.group_transfer(&transfer, 0).unwrap();
+        let moved = store.dialog_settings(target).unwrap();
+        for field in [
+            "settingsId",
+            "revision",
+            "model",
+            "effort",
+            "digest",
+            "threadId",
+            "cwd",
+            "ownerId",
+            "sessionId",
+        ] {
+            assert_eq!(moved[field], before[field], "{field}");
+        }
+        assert_eq!(
+            moved["bindingEpoch"],
+            before["bindingEpoch"].as_i64().unwrap() + 1
+        );
+        assert_eq!(moved["scope"], "-100:7");
+        assert!(store.get_session(source).unwrap().is_none());
+        assert!(store.group_scope_closed(source).unwrap());
+        assert_eq!(
+            store.explicit_session_title(target).unwrap().as_deref(),
+            Some("Source title")
+        );
+        assert_eq!(
+            store.session_title_created_at(target).unwrap(),
+            "2026-12-18T00:00:00Z"
+        );
+        let conn = store.conn.lock().unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM dialog_settings_members WHERE session_id=?1",
+                [destination["sessionId"].as_i64().unwrap()],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT count(*) FROM dialog_settings WHERE settings_id=?1",
+                [destination_before["settingsId"].as_str().unwrap()],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT snapshot_json FROM turn_settings WHERE turn_id=?1",
+                [turn],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            saved
+        );
+        assert_eq!(
+            conn.query_row(
+                "SELECT model FROM sessions WHERE id=?1",
+                [original.id],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "legacy-model"
+        );
+        drop(conn);
+        assert!(store.dialog_control(&late_source, 10, true).is_err());
+        assert!(store.dialog_control(&late_target, 11, true).is_err());
+        let mut next = store.get_session(target).unwrap().unwrap();
+        let next_turn = store
+            .start_turn_with_settings(&mut next, &request(target), None)
+            .unwrap();
+        assert_eq!(next.model.as_deref(), Some("synthetic-model"));
+        assert_eq!(next.reasoning_effort.as_deref(), Some("low"));
+        store
+            .record_turn_finished(next_turn, "completed", None)
+            .unwrap();
+        store.set_session_busy(target, false).unwrap();
+        let next_change = control(&store, target, 200, Kind::SetEffort, json!("high"));
+        store.dialog_control(&next_change, 12, true).unwrap();
+        assert_eq!(store.group_transfer(&transfer, 0).unwrap(), receipt);
+        let changed = store.dialog_settings(target).unwrap();
+        assert_eq!(changed["settingsId"], before["settingsId"]);
+        assert_eq!(changed["revision"], 3);
+        assert_eq!(changed["effort"], "high");
+        store.release_instance_lock().unwrap();
+        drop(store);
+        let store = Store::open(tmp.path(), &[100], &defaults()).unwrap();
+        store.configure_dialog_settings(true).unwrap();
+        assert_eq!(store.dialog_settings(target).unwrap(), changed);
+        assert_eq!(store.group_transfer(&transfer, 0).unwrap(), receipt);
+        // Explicit new/rebind still resets membership rather than carrying a stale overlay.
+        store.group_new_session(target, 100).unwrap();
+        let fresh = store.dialog_settings(target).unwrap();
+        assert_ne!(fresh["settingsId"], before["settingsId"]);
+        assert_eq!(fresh["revision"], 0);
+        store
+            .attach_session_codex_thread(target, "manual-new-binding")
+            .unwrap();
+        assert_eq!(store.dialog_settings(target).unwrap()["revision"], 0);
+    }
+
     #[test]
     fn shared_member_and_owner_same_overlay_preserve_immutable_identity_unknown_and_raw_guards() {
         let tmp = tempfile::NamedTempFile::new().unwrap();

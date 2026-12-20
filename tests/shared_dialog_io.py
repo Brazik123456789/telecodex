@@ -24,7 +24,7 @@ def wait(predicate, detail=lambda: '', seconds=12):
     raise AssertionError('shared-dialog fixture timeout: ' + str(detail()))
 
 
-def main(binary, dialog_controls=False):
+def main(binary, dialog_controls=False, exclusive_transfer=False):
     with tempfile.TemporaryDirectory(prefix='native-shared-dialog-') as name:
         root = pathlib.Path(name)
         dbpath = root / 'state.sqlite'
@@ -218,6 +218,39 @@ import_desktop_history=false
             wait(lambda: status(first, 'settled'), lambda: (query('SELECT * FROM incoming_updates'), rpc()))
             source = control('session', {'scope': '100:0'})['result']
             target = control('bindGroup', {'scope': '-100:7'})['result']
+            if exclusive_transfer:
+                before, old_source = dialog('readSettings','100:0',100)
+                dialog('setModel',params={'expectedRevision':0,'value':'alternate-model'})
+                stale_target, old_target = dialog('readSettings')
+                params={'transferId':str(uuid.uuid4()),'sourceScope':'100:0','targetScope':'-100:7','expectedSessionId':source['sessionId'],'expectedBindingEpoch':source['bindingEpoch']}
+                moved=control('transfer',params)['result']
+                assert moved['status']=='moved' and moved['sessionId']==source['sessionId']
+                after,_=dialog('readSettings')
+                for field in ['settingsId','revision','model','effort','digest','threadId','cwd','ownerId','sessionId']:
+                    assert after['result'][field]==before['result'][field],(field,before,after)
+                assert after['result']['scope']=='-100:7' and after['result']['bindingEpoch']==source['bindingEpoch']+1
+                assert query('SELECT count(*) FROM dialog_settings_members WHERE session_id=?',(target['sessionId'],))==[(0,)]
+                assert query('SELECT binding_epoch,settings_id FROM dialog_settings_members WHERE session_id=?',(source['sessionId'],))==[(after['result']['bindingEpoch'],before['result']['settingsId'])]
+                for prior in [old_source,old_target]:
+                    prior['requestNonce']=str(uuid.uuid4()); prior['source']['sourceReceipt']=str(uuid.uuid4()); prior['kind']='setEffort'; prior['params']={'expectedRevision':2,'value':'high'}
+                    denied,_=dialog('setEffort',envelope=prior); assert 'error' in denied
+                (root / 'ack-group-active').touch(); (root / 'finish-group-active').touch()
+                group,_=group_input('group-active',after['result']['groupEpoch'])
+                gid=submit(group)
+                wait(lambda:status(gid,'settled'),lambda:(query('SELECT update_id,status FROM incoming_updates'),rpc()))
+                starts=[r for r in rpc() if r.get('method')=='turn/start']
+                assert len(starts)==2 and all(r['params']['model']=='synthetic-model' and r['params']['effort']=='low' for r in starts)
+                snapshot=json.loads(query('SELECT snapshot_json FROM turn_settings ORDER BY turn_id DESC LIMIT 1')[0][0])
+                assert snapshot['scope']=='-100:7' and snapshot['revision']==2 and snapshot['settingsId']==before['result']['settingsId']
+                changed,_=dialog('setEffort',params={'expectedRevision':2,'value':None})
+                assert control('transfer',params)['result']==moved
+                reread,_=dialog('readSettings')
+                assert reread['result']==changed['result'] and reread['result']['revision']==3
+                assert query('SELECT model,reasoning_effort FROM sessions')==[(None,None)]
+                assert query("SELECT count(*) FROM turns WHERE status!='completed'")==[(0,)]
+                assert not query("SELECT update_id FROM incoming_updates WHERE status='undetermined'")
+                print(json.dumps({'scenario':'exclusive_transfer_settings_io','same_session_thread_settings_revision':True,'stale_destination_removed':True,'late_controls_denied':True,'next_turn_preserved_settings':True,'idempotent_retry_preserves_later_setting':True,'provider_turns':2}),flush=True)
+                return
             link_id = str(uuid.uuid4())
             params = {'linkId': link_id, 'sourceScope': '100:0', 'targetScope': '-100:7',
                       'expectedSessionId': source['sessionId'], 'expectedBindingEpoch': source['bindingEpoch'],
@@ -355,4 +388,4 @@ import_desktop_history=false
 
 
 if __name__ == '__main__':
-    main(str(pathlib.Path(sys.argv[1]).resolve()), '--dialog-controls' in sys.argv[2:])
+    main(str(pathlib.Path(sys.argv[1]).resolve()), '--dialog-controls' in sys.argv[2:] or '--exclusive-transfer' in sys.argv[2:], '--exclusive-transfer' in sys.argv[2:])
