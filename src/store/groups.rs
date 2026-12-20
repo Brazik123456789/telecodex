@@ -71,6 +71,8 @@ impl Store {
         let held:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM incoming_updates WHERE status IN ('received','processing','queued','steering','answering','started','undetermined') AND json_extract(payload_json,'$.message.chat.id')=?1 AND COALESCE(json_extract(payload_json,'$.message.message_thread_id'),0)=?2) OR EXISTS(SELECT 1 FROM turns WHERE session_id=?3 AND status='running')",params![key.chat_id,key.thread_id,session],|r|r.get(0))?;
         anyhow::ensure!(!held, "group new session requires idle known scope");
         tx.execute("UPDATE sessions SET codex_thread_id=NULL,force_fresh_thread=1,last_assistant_text=NULL,manual_generation=manual_generation+1,question_epoch=question_epoch+1 WHERE id=?1",[session])?;
+        tx.execute("UPDATE sessions SET session_title=NULL WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM bot_state WHERE key=?2)",params![session,format!("session_title_owner:{}:{}",key.chat_id,key.thread_id)])?;
+        tx.execute("INSERT INTO bot_state(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![format!("session_title_created:{}:{}",key.chat_id,key.thread_id),now_string()])?;
         tx.execute(
             "UPDATE group_bindings SET binding_epoch=binding_epoch+1 WHERE session_id=?1",
             [session],

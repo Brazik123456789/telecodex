@@ -693,27 +693,16 @@ fn session_button_label(summary: &CodexThreadSummary) -> String {
 
 pub(super) fn session_title_label(
     session: &crate::models::SessionRecord,
-    chat: &crate::telegram::Chat,
+    _chat: &crate::telegram::Chat,
 ) -> String {
-    if let Some(title) = session.session_title.as_deref().map(str::trim) {
-        if !title.is_empty() {
-            return title.to_string();
-        }
-    }
-    if session.key.thread_id == 0 {
-        match chat.kind.as_str() {
-            "private" => "Direct chat".to_string(),
-            _ => chat
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|title| !title.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| "Main thread".to_string()),
-        }
-    } else {
-        format!("Topic #{}", session.key.thread_id)
-    }
+    session
+        .display_title
+        .as_deref()
+        .or(session.session_title.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Новый чат")
+        .to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -775,14 +764,6 @@ pub(super) fn current_session_label(
     session: &crate::models::SessionRecord,
     chat: &crate::telegram::Chat,
 ) -> String {
-    if let Some(thread_id) = session.codex_thread_id.as_deref() {
-        if let Ok(Some(summary)) = find_thread_by_id(&default_codex_home(), thread_id) {
-            let title = summary.title.trim();
-            if !title.is_empty() {
-                return title.to_string();
-            }
-        }
-    }
     session_title_label(session, chat)
 }
 

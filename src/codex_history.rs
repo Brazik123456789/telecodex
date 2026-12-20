@@ -139,6 +139,24 @@ pub fn find_thread_by_id(codex_home: &Path, thread_id: &str) -> Result<Option<Co
         .find(|thread| thread.id == thread_id))
 }
 
+/// A genuine saved native name, never a rollout first-message preview.
+pub fn named_thread_by_id(codex_home: &Path, id: &str) -> Result<Option<CodexThreadSummary>> {
+    let index = read_session_index(&codex_home.join("session_index.jsonl"))?;
+    let Some(name) = index
+        .get(id)
+        .and_then(|e| e.thread_name.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let Some(mut thread) = find_thread_by_id(codex_home, id)? else {
+        return Ok(None);
+    };
+    thread.title = name.to_string();
+    Ok(Some(thread))
+}
+
 pub fn find_thread_by_prefix(
     codex_home: &Path,
     cwd: &Path,
@@ -309,6 +327,12 @@ fn apply_session_index_and_sort(
 ) -> Result<Vec<CodexThreadSummary>> {
     let titles = read_session_index(&codex_home.join("session_index.jsonl"))?;
     for summary in &mut summaries {
+        // A legacy broker placeholder is a preview, never a saved human name.
+        // Use the rollout's creation timestamp before index updated_at is applied.
+        if summary.title == "Материалы пользователя" {
+            let date = summary.updated_at.chars().take(10).collect::<String>();
+            summary.title = format!("Новый чат · {date}");
+        }
         if let Some(index) = titles.get(&summary.id) {
             if let Some(title) = index.thread_name.as_deref().map(str::trim) {
                 if !title.is_empty() {

@@ -31,6 +31,7 @@ mod questions;
 mod questions_v2;
 mod rename;
 mod support;
+mod titles;
 mod turns;
 
 use crate::{
@@ -606,7 +607,11 @@ impl App {
 
         let session = self.ensure_session(session_key, from.id)?;
         let session = self.resolve_session_codex_binding(session)?;
-        let session = self.maybe_assign_session_title_from_text(session, text)?;
+        let session = if material_only || prepared_steer.is_some() {
+            session
+        } else {
+            self.maybe_assign_session_title_from_text(session, text)?
+        };
         self.announce_session_if_switched(from.id, &message.chat, session.key, &session)
             .await?;
         if let Some(prompt) = &prepared_steer {
@@ -1787,6 +1792,7 @@ impl App {
         let session_key = SessionKey::new(message.chat.id, message.message_thread_id);
         let session = self.ensure_session(session_key, user.tg_user_id)?;
         self.shared.store.clear_session_conversation(session_key)?;
+        self.shared.store.reset_auto_session_title(session_key)?;
         if let Some(title) = title
             .as_deref()
             .map(str::trim)
@@ -1794,7 +1800,7 @@ impl App {
         {
             self.shared
                 .store
-                .set_session_title(session_key, Some(title))?;
+                .set_explicit_session_title(session_key, title)?;
         }
         self.send_status(
             message.chat.id,
@@ -1895,6 +1901,7 @@ impl App {
             .store
             .get_session(session_key)?
             .ok_or_else(|| anyhow!("failed to reload ensured session"))
+            .and_then(|session| titles::with_display_title(&self.shared, session))
     }
 
     fn ensure_resolved_session(
@@ -1930,7 +1937,8 @@ impl App {
         &self,
         session: crate::models::SessionRecord,
     ) -> Result<crate::models::SessionRecord> {
-        resolve_session_codex_binding_from_history(&self.shared, session)
+        let session = resolve_session_codex_binding_from_history(&self.shared, session)?;
+        titles::with_display_title(&self.shared, session)
     }
 
     fn bind_session_to_codex_summary(

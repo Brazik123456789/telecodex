@@ -23,7 +23,7 @@ fn sample_turn_workspace() -> TurnWorkspace {
     TurnWorkspace { root, out_dir }
 }
 
-fn sample_defaults() -> SessionDefaults {
+pub(super) fn sample_defaults() -> SessionDefaults {
     SessionDefaults {
         cwd: sample_workspace(),
         model: Some("gpt-5.4".to_string()),
@@ -139,7 +139,7 @@ fn sample_config(db_path: PathBuf, default_cwd: PathBuf) -> Config {
 }
 
 /// Build an isolated app fixture with a temporary SQLite store and empty picker state.
-fn sample_app() -> (App, NamedTempFile) {
+pub(super) fn sample_app() -> (App, NamedTempFile) {
     let db = NamedTempFile::new().unwrap();
     let config = sample_config(db.path().to_path_buf(), sample_workspace());
     let store = Store::open(db.path(), &[100], &sample_defaults()).unwrap();
@@ -608,6 +608,7 @@ fn hides_sessions_overview_body_when_keyboard_is_available() {
         id: 1,
         key: SessionKey::new(-1001234567890, Some(323)),
         session_title: Some("Water meter".to_string()),
+        display_title: None,
         codex_thread_id: Some("019ce152-99e8-7c30-b5b7-166e6aebd550".to_string()),
         force_fresh_thread: false,
         updated_at: "2026-03-13T10:00:00Z".to_string(),
@@ -642,6 +643,7 @@ fn builds_clickable_chat_sessions_keyboard() {
         id: 1,
         key: SessionKey::new(-1001234567890, Some(323)),
         session_title: Some("Water meter".to_string()),
+        display_title: None,
         codex_thread_id: Some("019ce152-99e8-7c30-b5b7-166e6aebd550".to_string()),
         force_fresh_thread: false,
         updated_at: "2026-03-13T10:00:00Z".to_string(),
@@ -680,6 +682,7 @@ fn builds_topic_links_for_dashboard_root_sessions_keyboard() {
         id: 1,
         key: SessionKey::new(-1001234567890, None),
         session_title: Some("Dashboard".to_string()),
+        display_title: None,
         codex_thread_id: None,
         force_fresh_thread: false,
         updated_at: "2026-03-13T10:00:00Z".to_string(),
@@ -699,6 +702,7 @@ fn builds_topic_links_for_dashboard_root_sessions_keyboard() {
         id: 2,
         key: SessionKey::new(-1001234567890, Some(323)),
         session_title: Some("Water meter".to_string()),
+        display_title: None,
         codex_thread_id: Some("019ce152-99e8-7c30-b5b7-166e6aebd550".to_string()),
         force_fresh_thread: false,
         updated_at: "2026-03-13T10:00:00Z".to_string(),
@@ -744,6 +748,7 @@ fn session_environment_match_requires_same_title_and_cwd() {
         id: 1,
         key: SessionKey::new(1, Some(10)),
         session_title: Some("Ops Alerts".to_string()),
+        display_title: None,
         codex_thread_id: Some("019".to_string()),
         force_fresh_thread: false,
         updated_at: "2026-03-14T10:00:00Z".to_string(),
@@ -783,6 +788,7 @@ fn forum_sync_preserves_manual_codex_binding() {
         id: 1,
         key: SessionKey::new(-1001234567890, Some(323)),
         session_title: Some("kombez".to_string()),
+        display_title: None,
         codex_thread_id: Some("manual-thread".to_string()),
         force_fresh_thread: false,
         updated_at: "2026-03-13T10:00:00Z".to_string(),
@@ -817,6 +823,7 @@ fn forum_sync_seeds_unbound_environment_session() {
         id: 1,
         key: SessionKey::new(-1001234567890, Some(323)),
         session_title: Some("kombez".to_string()),
+        display_title: None,
         codex_thread_id: None,
         force_fresh_thread: false,
         updated_at: "2026-03-13T10:00:00Z".to_string(),
@@ -851,6 +858,7 @@ fn forum_sync_preserves_fresh_thread_request() {
         id: 1,
         key: SessionKey::new(-1001234567890, Some(323)),
         session_title: Some("kombez".to_string()),
+        display_title: None,
         codex_thread_id: None,
         force_fresh_thread: true,
         updated_at: "2026-03-13T10:00:00Z".to_string(),
@@ -885,6 +893,7 @@ fn format_session_status_marks_unbound_codex_session() {
         id: 1,
         key: SessionKey::new(-1001234567890, Some(323)),
         session_title: Some("Water meter".to_string()),
+        display_title: None,
         codex_thread_id: None,
         force_fresh_thread: false,
         updated_at: "2026-03-13T10:00:00Z".to_string(),
@@ -921,6 +930,7 @@ fn format_session_status_marks_fresh_codex_session() {
         id: 1,
         key: SessionKey::new(-1001234567890, Some(323)),
         session_title: Some("Water meter".to_string()),
+        display_title: None,
         codex_thread_id: None,
         force_fresh_thread: true,
         updated_at: "2026-03-13T10:00:00Z".to_string(),
@@ -1100,6 +1110,7 @@ fn history_callback_matches_only_current_session_binding() {
         id: 1,
         key: SessionKey::new(1, Some(2)),
         session_title: Some("kombez".to_string()),
+        display_title: None,
         codex_thread_id: Some("019ce672-9445-7612-bc5e-c8243a0d1915".to_string()),
         force_fresh_thread: false,
         updated_at: "2026-03-13T10:00:00Z".to_string(),
@@ -1132,6 +1143,7 @@ fn history_callback_rejects_unbound_fresh_session() {
         id: 1,
         key: SessionKey::new(1, Some(2)),
         session_title: Some("kombez".to_string()),
+        display_title: None,
         codex_thread_id: None,
         force_fresh_thread: true,
         updated_at: "2026-03-13T10:00:00Z".to_string(),
@@ -1160,6 +1172,7 @@ fn formats_stale_history_page_for_rebound_topic() {
         id: 1,
         key: SessionKey::new(1, Some(2)),
         session_title: Some("kombez".to_string()),
+        display_title: None,
         codex_thread_id: Some("019ce672-9445-7612-bc5e-c8243a0d1916".to_string()),
         force_fresh_thread: false,
         updated_at: "2026-03-13T10:00:00Z".to_string(),
@@ -1189,6 +1202,7 @@ fn builds_import_button_for_seed_environment() {
         id: 1,
         key: SessionKey::new(-1001234567890, Some(323)),
         session_title: Some("Current topic".to_string()),
+        display_title: None,
         codex_thread_id: Some("019ce152-99e8-7c30-b5b7-166e6aebd550".to_string()),
         force_fresh_thread: false,
         updated_at: "2026-03-13T10:00:00Z".to_string(),
@@ -1320,6 +1334,7 @@ fn builds_clickable_codex_sessions_keyboard() {
         id: 1,
         key: SessionKey::new(1, Some(2)),
         session_title: Some("Telecodex".to_string()),
+        display_title: None,
         codex_thread_id: Some("019ce672-9445-7612-bc5e-c8243a0d1915".to_string()),
         force_fresh_thread: false,
         updated_at: "2026-03-13T10:00:00Z".to_string(),
@@ -1492,6 +1507,7 @@ fn keeps_audio_transcript_in_user_prompt_only() {
         id: 1,
         key: SessionKey::new(1, Some(2)),
         session_title: Some("Voice notes".to_string()),
+        display_title: None,
         codex_thread_id: None,
         force_fresh_thread: false,
         updated_at: "2026-03-13T10:00:00Z".to_string(),
@@ -1552,6 +1568,7 @@ fn keeps_non_transcribed_audio_paths_in_user_prompt() {
         id: 1,
         key: SessionKey::new(1, Some(2)),
         session_title: Some("Voice notes".to_string()),
+        display_title: None,
         codex_thread_id: None,
         force_fresh_thread: false,
         updated_at: "2026-03-13T10:00:00Z".to_string(),

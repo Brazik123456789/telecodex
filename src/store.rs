@@ -585,6 +585,13 @@ impl Store {
                 key.chat_id, key.thread_id
             )],
         )?;
+        tx.execute(
+            "DELETE FROM bot_state WHERE key=?1",
+            params![format!(
+                "session_title_created:{}:{}",
+                key.chat_id, key.thread_id
+            )],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -693,6 +700,23 @@ impl Store {
             "UPDATE sessions SET session_title = ?3, updated_at = ?4 WHERE chat_id = ?1 AND thread_id = ?2",
             params![key.chat_id, key.thread_id, session_title, now_string()],
         )
+    }
+
+    pub fn session_title_created_at(&self, key: SessionKey) -> Result<String> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        Ok(conn.query_row("SELECT COALESCE((SELECT value FROM bot_state WHERE key=?3),created_at) FROM sessions WHERE chat_id=?1 AND thread_id=?2",
+            params![key.chat_id,key.thread_id,format!("session_title_created:{}:{}",key.chat_id,key.thread_id)], |r|r.get(0))?)
+    }
+
+    /// Reset only an automatic label when the existing slot starts a new conversation.
+    pub fn reset_auto_session_title(&self, key: SessionKey) -> Result<()> {
+        let mut conn = self.conn.lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let explicit = format!("session_title_owner:{}:{}", key.chat_id, key.thread_id);
+        tx.execute("UPDATE sessions SET session_title=NULL WHERE chat_id=?1 AND thread_id=?2 AND NOT EXISTS(SELECT 1 FROM bot_state WHERE key=?3)",params![key.chat_id,key.thread_id,explicit])?;
+        tx.execute("INSERT INTO bot_state(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",params![format!("session_title_created:{}:{}",key.chat_id,key.thread_id),now_string()])?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn explicit_session_title(&self, key: SessionKey) -> Result<Option<String>> {
@@ -1295,6 +1319,7 @@ fn map_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRecord> {
             thread_id: row.get(2)?,
         },
         session_title: row.get(3)?,
+        display_title: None,
         codex_thread_id: row.get(4)?,
         force_fresh_thread: row.get::<_, i64>(5)? != 0,
         updated_at: row.get(17)?,

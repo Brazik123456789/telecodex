@@ -88,10 +88,17 @@ impl App {
                     }
                     self.shared.store.group_new_session(key, c.owner_id)
                 }
-                "session" => self.shared.store.group_session(
-                    group::scope(c.params.scope.as_deref().context("scope required")?)?,
-                    c.owner_id,
-                ),
+                "session" => {
+                    let key = group::scope(c.params.scope.as_deref().context("scope required")?)?;
+                    let mut receipt = self.shared.store.group_session(key, c.owner_id)?;
+                    let session = self
+                        .shared
+                        .store
+                        .get_session(key)?
+                        .context("session missing")?;
+                    receipt["title"] = json!(titles::display_title(&self.shared, &session)?);
+                    Ok(receipt)
+                }
                 "transferStatus" => {
                     let receipt = self.shared.store.group_transfer_status(
                         c.params
