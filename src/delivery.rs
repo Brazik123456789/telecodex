@@ -1,4 +1,5 @@
 //! Output identity and private opt-in broker protocol; never model input.
+pub mod files;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone)]
@@ -64,18 +65,10 @@ pub struct DeliveryProof {
     pub file_manifest: Option<FileManifest>,
 }
 
-/// Bounded, no-follow file read used immediately before upload verification.
-pub fn read_file(path: &std::path::Path, size: u64) -> anyhow::Result<Vec<u8>> {
+/// Read a previously opened regular file, without reopening its pathname.
+pub fn read_file(file: std::fs::File, size: u64) -> anyhow::Result<Vec<u8>> {
     use std::io::Read;
     anyhow::ensure!(size <= 32 * 1024 * 1024, "output file exceeds upload quota");
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options.open(path)?;
     anyhow::ensure!(
         file.metadata()?.is_file() && file.metadata()?.len() == size,
         "output file size/type changed"

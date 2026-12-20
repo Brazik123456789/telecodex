@@ -157,7 +157,7 @@ impl TelegramClient {
     pub async fn deliver_artifact(
         &self,
         proof: &crate::delivery::DeliveryProof,
-        path: &std::path::Path,
+        file: std::fs::File,
         qualified: bool,
     ) -> Result<Message> {
         use sha2::{Digest, Sha256};
@@ -172,7 +172,7 @@ impl TelegramClient {
                 )?,
             "output file descriptor changed after intent"
         );
-        let bytes = crate::delivery::read_file(path, manifest.size)?;
+        let bytes = crate::delivery::read_file(file, manifest.size)?;
         anyhow::ensure!(
             bytes.len() as u64 == manifest.size
                 && format!("{:x}", Sha256::digest(&bytes)) == manifest.sha256,
@@ -1977,7 +1977,7 @@ pub(crate) mod tests {
             file_manifest: Some(manifest),
         };
         let error = client
-            .deliver_artifact(&proof, file.path(), false)
+            .deliver_artifact(&proof, std::fs::File::open(file.path()).unwrap(), false)
             .await
             .unwrap_err();
         assert!(!format!("{error:#}").contains(token));

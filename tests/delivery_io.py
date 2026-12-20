@@ -52,6 +52,9 @@ def run(mode):
         unknown_case = mode in ('unknown', 'timeout', 'partial', 'artifact_failure', 'final_failure', 'legacy_unknown')
         two_scopes = mode == 'scopes'
         rpc_hold = mode == 'rpc_hold'
+        boundary_hold = mode in ('source_out_symlink', 'source_parent_symlink', 'archive_parent_symlink', 'archive_parent_race')
+        original_sources, outside_canaries, saved_archives = [], [], []
+        boundary_changed = threading.Event()
         hold_message = 'Запрос сохранён. Передача приостановлена; проверьте /status. Повторять задачу не нужно.'
 
         class Native(socketserver.BaseRequestHandler):
@@ -130,8 +133,42 @@ def run(mode):
                         send({'id': identity, 'result': {'turn': {'id': turn}}})
                         send({'method': 'turn/started', 'params': {'threadId': thread, 'turn': {'id': turn}}})
                         # Output bytes exist before Telegram delivery. All paths are fixture-owned.
-                        for output in root.glob('.telecodex/turns/*/out'):
+                        for output in list(root.glob('.telecodex/turns/*/out')):
                             (output / 'answer.txt').write_bytes(b'durable produced file')
+                            original = output / 'answer.txt'
+                            if mode == 'source_out_symlink':
+                                outside = root / 'outside-source'
+                                outside.mkdir()
+                                canary = outside / 'private-canary.txt'
+                                canary.write_bytes(b'private fixture canary')
+                                saved = output.with_name('original-output')
+                                output.rename(saved)
+                                original = saved / 'answer.txt'
+                                output.symlink_to(outside, target_is_directory=True)
+                                outside_canaries.append(canary)
+                                boundary_changed.set()
+                            elif mode == 'source_parent_symlink':
+                                parent = output.parent.parent
+                                saved = parent.with_name('turns-before-swap')
+                                parent.rename(saved)
+                                original = saved / output.parent.name / 'out/answer.txt'
+                                outside = root / 'outside-source-parent'
+                                redirected = outside / output.parent.name / 'out'
+                                redirected.mkdir(parents=True)
+                                canary = redirected / 'private-canary.txt'
+                                canary.write_bytes(b'private fixture canary')
+                                parent.symlink_to(outside, target_is_directory=True)
+                                outside_canaries.append(canary)
+                                boundary_changed.set()
+                            elif mode == 'archive_parent_symlink':
+                                outside = root / 'outside-archive'
+                                outside.mkdir()
+                                canary = outside / 'private-canary.txt'
+                                canary.write_bytes(b'private fixture canary')
+                                (root / '.telecodex/outputs').symlink_to(outside, target_is_directory=True)
+                                outside_canaries.append(canary)
+                                boundary_changed.set()
+                            original_sources.append(original)
                         item('same-event', 'same text')
                         started.set()
                         if two_scopes:
@@ -227,6 +264,25 @@ def run(mode):
                         lookups.append(proof['op_id'])
                         receipt = receipts.get(proof['op_id'])
                     self.reply({'schema': 1, 'op_id': proof['op_id'], 'state': 'known' if receipt else 'unknown', **({'message': receipt} if receipt else {})})
+                elif method == 'sendChatAction' and mode == 'archive_parent_race' and body.get('action') == 'upload_document' and not boundary_changed.is_set():
+                    # Snapshot and operation intent already exist. Replace the
+                    # archive ancestor during an actual HTTP await before upload.
+                    parent = root / '.telecodex/outputs'
+                    saved = parent.with_name('outputs-before-swap')
+                    parent.rename(saved)
+                    outside = root / 'outside-archive-race'
+                    outside.mkdir()
+                    for archive in saved.iterdir():
+                        assert archive.is_dir()
+                        saved_archives.append(archive)
+                        replacement = outside / archive.name
+                        replacement.mkdir()
+                        canary = replacement / 'answer.txt'
+                        canary.write_bytes(b'private fixture canary')
+                        outside_canaries.append(canary)
+                    parent.symlink_to(outside, target_is_directory=True)
+                    boundary_changed.set()
+                    self.reply(True)
                 elif 'brazikai_delivery' in body:
                     proof = body.pop('brazikai_delivery')
                     operation = proof['op_id']
@@ -315,9 +371,19 @@ import_desktop_history=false
             assert len(steers) == (0 if two_scopes or rpc_hold else 2), steers
             assert not failures, failures
             for _, _, archive, manifest, _ in outputs:
-                if not rpc_hold:
+                if not rpc_hold and not boundary_hold:
                     assert pathlib.Path(archive, 'answer.txt').read_bytes() == b'durable produced file'
                     assert json.loads(manifest)[0]['size'] == len(b'durable produced file')
+            if boundary_hold:
+                assert boundary_changed.is_set(), 'fixture boundary swap never occurred'
+                assert original_sources and all(path.read_bytes() == b'durable produced file' for path in original_sources), original_sources
+                assert outside_canaries and all(path.read_bytes() == b'private fixture canary' for path in outside_canaries), outside_canaries
+                assert not any(proof.get('file_manifest') for proof, _ in sends), 'directory boundary hold attempted an artifact upload'
+                assert all(output[1] != 'known' for output in outputs), outputs
+                if mode == 'archive_parent_race':
+                    assert saved_archives and all((path / 'answer.txt').read_bytes() == b'durable produced file' for path in saved_archives)
+                else:
+                    assert all(json.loads(output[3]) == [] for output in outputs), outputs
             if rpc_hold:
                 ui = [html.unescape(body.get('text','')) for method,body in calls if method == 'sendMessage']
                 assert hold_message in ui, ui
@@ -348,11 +414,14 @@ import_desktop_history=false
             poll_before = polls[0]
             wait_for(lambda: polls[0] >= poll_before + 3, 10)
             assert (len(sends), len(starts)) == before
+            if boundary_hold:
+                assert all(path.read_bytes() == b'durable produced file' for path in original_sources)
+                assert all(path.read_bytes() == b'private fixture canary' for path in outside_canaries)
             with sqlite3.connect(root / 'state.sqlite') as db:
                 states = dict(db.execute('SELECT op_id,state FROM delivery_ops'))
                 for operation in attempts:
                     assert states[operation] == ('known' if operation in receipts else 'unknown'), states
-            print(json.dumps({'scenario': mode, 'provider_starts': len(starts), 'accepted_steers': len(steers), 'operation_attempts': len(attempts), 'read_only_lookups': len(lookups), 'restart_no_resubmit': True, 'files_preserved': not rpc_hold, 'human_error_without_code_data': rpc_hold or None}), flush=True)
+            print(json.dumps({'scenario': mode, 'provider_starts': len(starts), 'accepted_steers': len(steers), 'operation_attempts': len(attempts), 'read_only_lookups': len(lookups), 'restart_no_resubmit': True, 'files_preserved': not rpc_hold, 'human_error_without_code_data': rpc_hold or None, 'directory_boundary_held': boundary_hold or None}), flush=True)
         finally:
             if process.poll() is None:
                 process.terminate()

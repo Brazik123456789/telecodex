@@ -30,8 +30,20 @@ by the additive schema/recovery migration.
 
 Final regular files are copied and fsynced into a separate private
 `.telecodex/outputs/` archive before any artifact upload and workspace cleanup.
-The manifest contains file field/name/SHA256/size; uploads read bounded regular
-files without following symlinks and verify the saved digest again. Input/temp
+The manifest contains file field/name/SHA256/size. Directory capabilities open
+**every absolute path component** with `openat(O_DIRECTORY|O_NOFOLLOW)`;
+`mkdirat`, `fdopendir/readdir`, child `openat` and `unlinkat` keep enumeration,
+creation, copy, hash, upload reads, expiry and workspace cleanup relative to the
+pinned descriptors. Upload consumes an already opened regular file, never a
+reopened child pathname, and verifies its saved digest again. Directory identity
+checks only hold cleanup/diagnostics after replacement; actual IO always uses the
+original descriptors, so a later rename cannot redirect it. Symlinked directory
+ancestors are rejected even when the file basename is regular. An unavailable or
+replaced boundary preserves provider completed and the source workspace.
+
+This filesystem boundary is qualified on Linux. Symlink aliases in configured
+output/archive absolute paths are not supported. Other platforms have no new
+qualification claim; non-Unix output archive IO fails closed. Input/temp
 workspace cleanup does not delete the archive. Failed archive IO preserves and
 records the source workspace for diagnosis. Restart may finish a pending archive;
 it never resumes provider work or submits a delivery operation.
@@ -115,6 +127,10 @@ provider/WebSocket, broker/HTTP, SQLite and temporary files. It covers two accep
 steers during a true output HTTP timeout, provider completion, lost response
 lookup, real unknown/restart, duplicate event versus equal-text distinct items,
 partial long output, artifact/final failure, two scopes and provider EOF unknown.
+Focused file-boundary journeys cover normal output, a symlinked `out`, a
+symlinked source ancestor, an archive ancestor symlink and ancestor replacement
+during an actual HTTP await before upload. Descriptor tests also swap a parent
+after pinning it and verify that read/write/expiry cannot reach the replacement.
 It is offline qualification, not live model/Telegram or user acceptance.
 
 This native prerequisite requires the separately qualified BrazikAI #145 broker

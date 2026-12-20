@@ -50,7 +50,13 @@ pub(super) async fn process_turn(
             shared.store.link_saved_question_answers(update_id)?;
         }
     }
-    let turn_workspace = prepare_turn_workspace(&session, turn_id)?;
+    let turn_workspace = match prepare_turn_workspace(&session, turn_id) {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            finish_pre_codex_turn_failure(&shared, &session, turn_id, &error)?;
+            return Err(error);
+        }
+    };
     let archive_dir = session
         .cwd
         .join(".telecodex")
@@ -392,7 +398,7 @@ pub(super) async fn process_turn(
         let _ = chat_action_task.await;
     }
     sink.lock().await.stop_activity().await;
-    let final_result = async {
+    let mut final_result = async {
         match run_result {
             Ok(summary) => {
                 shared.store.set_session_busy(session.key, false)?;
@@ -453,6 +459,19 @@ pub(super) async fn process_turn(
     }
     .await;
 
+    let archive_linked = retained_files
+        .as_ref()
+        .is_ok_and(|archive| archive.ensure_linked().is_ok());
+    if !archive_linked {
+        shared
+            .store
+            .output_delivery_state(turn_id, "held_archive_boundary")?;
+        if final_result.is_ok() {
+            final_result = Err(anyhow!(
+                "output archive boundary unavailable; source retained"
+            ));
+        }
+    }
     if let Err(error) = &final_result {
         shared
             .store
@@ -462,7 +481,7 @@ pub(super) async fn process_turn(
         .store
         .finish_output_delivery(turn_id, final_result.is_ok())?;
     shared.question_turn_changed.notify_waiters();
-    if retained_files.is_err() {
+    if !archive_linked {
         // Storage failures preserve the source workspace for diagnosis/recovery.
         // No artifact IO or automatic replay is authorized from this fallback.
         tracing::warn!("output archive failed; preserving source workspace for turn {turn_id}");
@@ -537,14 +556,14 @@ async fn create_preview_sink_or_fail(
 
 fn cleanup_paths(attachments: &[LocalAttachment], turn_root: &Path) {
     for path in attachments.iter().map(|attachment| &attachment.path) {
-        if let Err(error) = fs::remove_file(path) {
+        if let Err(error) = crate::delivery::files::remove_file(path) {
             tracing::warn!(
                 "failed to remove temp attachment {}: {error}",
                 path.display()
             );
         }
     }
-    if let Err(error) = fs::remove_dir_all(turn_root) {
+    if let Err(error) = crate::delivery::files::remove_tree(turn_root) {
         tracing::warn!(
             "failed to remove turn workspace {}: {error}",
             turn_root.display()
@@ -1489,7 +1508,7 @@ fn prepare_turn_workspace(
         .join("turns")
         .join(format!("{turn_id}-{}", Uuid::now_v7()));
     let out_dir = root.join("out");
-    fs::create_dir_all(&out_dir)?;
+    crate::delivery::files::Directory::create(&out_dir)?;
     Ok(TurnWorkspace { root, out_dir })
 }
 
@@ -1814,16 +1833,14 @@ async fn send_generated_artifacts(
     shared: &Arc<AppShared>,
     session: &crate::models::SessionRecord,
     turn_id: i64,
-    out_dir: &Path,
+    out_dir: &crate::delivery::files::Directory,
 ) -> Result<()> {
-    let mut entries = fs::read_dir(out_dir)?.collect::<std::io::Result<Vec<_>>>()?;
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        if !entry.file_type()?.is_file() {
+    out_dir.ensure_linked()?;
+    for name in out_dir.names(65)? {
+        if !out_dir.is_regular(&name)? {
             continue;
         }
-        let path = entry.path();
-        let filename = entry.file_name().to_string_lossy().to_string();
+        let filename = name.to_string_lossy().to_string();
         let manifest = shared.store.artifact_manifest(turn_id, &filename)?;
         let field = manifest.field.as_str();
         let method = match field {
@@ -1861,9 +1878,11 @@ async fn send_generated_artifacts(
                         action,
                     )
                     .await;
+                out_dir.ensure_linked()?;
+                let file = out_dir.open_file(&name)?;
                 let result = shared
                     .telegram
-                    .deliver_artifact(&proof, &path, shared.config.telegram.delivery_v1)
+                    .deliver_artifact(&proof, file, shared.config.telegram.delivery_v1)
                     .await;
                 shared
                     .store
@@ -1872,6 +1891,7 @@ async fn send_generated_artifacts(
             }
         }
     }
+    out_dir.ensure_linked()?;
     Ok(())
 }
 

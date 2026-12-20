@@ -63,13 +63,13 @@ impl Store {
             "SELECT turn_id,archive_path,source_path FROM produced_outputs WHERE expires_at<?1 AND retention_state!='expired' AND provider_state!='running'"
         )?.query_map([now_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
         for (turn, path, source) in expired {
-            match fs::remove_dir_all(&path) {
+            match crate::delivery::files::remove_tree(Path::new(&path)) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
             if let Some(source) = source {
-                match fs::remove_dir_all(source) {
+                match crate::delivery::files::remove_tree(Path::new(&source)) {
                     Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error.into()),
@@ -157,82 +157,68 @@ impl Store {
 
     /// Snapshot flat, regular generated files before any artifact upload and
     /// before temporary workspace cleanup. Symlinks never escape this archive.
-    pub fn retain_files(&self, turn: i64, out: &Path) -> Result<PathBuf> {
-        let archive: String = self.conn.lock().expect("store mutex poisoned").query_row(
+    pub fn retain_files(&self, turn: i64, out: &Path) -> Result<crate::delivery::files::Directory> {
+        use crate::delivery::files::Directory;
+        use std::io::Seek;
+        let path: String = self.conn.lock().expect("store mutex poisoned").query_row(
             "SELECT archive_path FROM produced_outputs WHERE turn_id=?1",
             [turn],
             |r| r.get(0),
         )?;
-        let archive = PathBuf::from(archive);
-        fs::create_dir_all(&archive)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&archive, fs::Permissions::from_mode(0o700))?;
-        }
-        let mut entries = fs::read_dir(out)?
-            .take(1025)
-            .collect::<std::io::Result<Vec<_>>>()?;
-        entries.sort_by_key(|e| e.file_name());
+        // Both capabilities pin the actual directory objects. All enumeration,
+        // open/create/copy/hash operations below remain relative to these FDs.
+        let source = Directory::open(out)?;
+        let archive = Directory::create(Path::new(&path))?;
+        let names = source.names(1025)?;
+        let mut quota_exceeded = names.len() > 1024;
         let mut manifest = Vec::new();
         let mut bytes = 0u64;
-        let mut quota_exceeded = entries.len() > 1024;
-        for entry in entries {
-            if !entry.file_type()?.is_file() {
+        for name in names {
+            if !source.is_regular(&name)? {
                 continue;
             }
-            let size = entry.metadata()?.len();
+            let mut input = source.open_file(&name)?;
+            let size = input.metadata()?.len();
             if manifest.len() >= 64 || size > FILE_QUOTA.saturating_sub(bytes) {
                 quota_exceeded = true;
                 continue;
             }
-            let dst = archive.join(entry.file_name());
-            // create_new avoids overwriting an earlier snapshot on duplicate terminal.
-            let mut options = fs::OpenOptions::new();
-            options.read(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-            }
-            let mut input = options.open(entry.path())?;
-            anyhow::ensure!(
-                input.metadata()?.is_file(),
-                "output source is not a regular file"
-            );
-            if dst.exists() {
-                // A restart may finish an interrupted bounded archive, but cannot
-                // replace a previously saved file with later provider content.
-                let raw = crate::delivery::read_file(&dst, size)?;
-                anyhow::ensure!(
-                    raw.len() as u64 == size
-                        && raw.len() as u64 <= FILE_QUOTA.saturating_sub(bytes),
-                    "interrupted archive identity mismatch"
-                );
-                bytes += raw.len() as u64;
-                manifest.push(serde_json::json!({"field":crate::delivery::file_field(&dst),"filename":entry.file_name().to_string_lossy(),"size":raw.len(),"sha256":format!("{:x}",Sha256::digest(&raw))}));
-                continue;
-            }
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&dst)?;
-            let copied = std::io::copy(
-                &mut std::io::Read::by_ref(&mut input).take(size + 1),
-                &mut file,
-            )?;
-            anyhow::ensure!(copied == size, "output file changed during snapshot");
-            file.sync_all()?;
-            bytes += copied;
-            let raw = crate::delivery::read_file(&dst, size)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&dst, fs::Permissions::from_mode(0o400))?;
-            }
-            manifest.push(serde_json::json!({"field":crate::delivery::file_field(&dst),"filename":entry.file_name().to_string_lossy(),"size":copied,"sha256":format!("{:x}",Sha256::digest(&raw))}));
+            let raw = match archive.create_file(&name) {
+                Ok(mut file) => {
+                    let copied = std::io::copy(
+                        &mut std::io::Read::by_ref(&mut input).take(size + 1),
+                        &mut file,
+                    )?;
+                    anyhow::ensure!(copied == size, "output file changed during snapshot");
+                    file.sync_all()?;
+                    file.rewind()?;
+                    let raw = crate::delivery::read_file(file.try_clone()?, size)?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        file.set_permissions(fs::Permissions::from_mode(0o400))?;
+                    }
+                    raw
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    // Restart can reuse immutable saved bytes, but never follow
+                    // a replacement child symlink or change an old snapshot.
+                    let saved = crate::delivery::read_file(archive.open_file(&name)?, size)?;
+                    let current = crate::delivery::read_file(input.try_clone()?, size)?;
+                    anyhow::ensure!(
+                        saved == current,
+                        "interrupted archive differs from produced file"
+                    );
+                    saved
+                }
+                Err(error) => return Err(error.into()),
+            };
+            bytes += raw.len() as u64;
+            manifest.push(serde_json::json!({"field":crate::delivery::file_field(Path::new(&name)),"filename":name.to_string_lossy(),"size":raw.len(),"sha256":format!("{:x}",Sha256::digest(&raw))}));
         }
-        fs::File::open(&archive)?.sync_all()?;
+        source.ensure_linked()?;
+        archive.ensure_linked()?;
+        archive.sync()?;
         self.conn.lock().expect("store mutex poisoned").execute(
             "UPDATE produced_outputs SET manifest=?2,bytes=?3,retention_state=?4 WHERE turn_id=?1",
             params![
@@ -644,10 +630,10 @@ mod tests {
             Some("completed")
         );
         assert_eq!(
-            fs::read_to_string(archive.join("answer.txt")).unwrap(),
+            fs::read_to_string(archive.path().join("answer.txt")).unwrap(),
             "produced"
         );
-        assert!(!archive.join("not-an-artifact").exists());
+        assert!(!archive.path().join("not-an-artifact").exists());
         let manifest: String = store
             .conn
             .lock()
@@ -692,7 +678,7 @@ mod tests {
             .execute("UPDATE produced_outputs SET expires_at='2000'", [])
             .unwrap();
         store.expire_outputs().unwrap();
-        assert!(!archive.exists());
+        assert!(!archive.path().exists());
         assert_eq!(
             store.turn_status(turn).unwrap().as_deref(),
             Some("completed")
@@ -756,10 +742,10 @@ mod tests {
             .unwrap();
         let archive = store.retain_files(turn, &out).unwrap();
         assert_eq!(
-            fs::read_to_string(archive.join("answer.txt")).unwrap(),
+            fs::read_to_string(archive.path().join("answer.txt")).unwrap(),
             "bounded"
         );
-        assert!(!archive.join("oversized.bin").exists());
+        assert!(!archive.path().join("oversized.bin").exists());
         let state: String = store
             .conn
             .lock()
@@ -801,6 +787,56 @@ mod tests {
         assert_eq!(stored, diagnostic);
         assert!(
             !crate::codex::user_failure_message(&anyhow!(diagnostic)).contains("private_contract")
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn source_boundary_hold_preserves_completed_and_expiry_rejects_archive_parent_link() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let defaults = defaults(dir.path());
+        let store = Store::open(&dir.path().join("db"), &[100], &defaults).unwrap();
+        let turn = start(&store, SessionKey::new(100, Some(7)), &defaults);
+        let source = dir.path().join("source");
+        let out = source.join("out");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("answer"), "owned").unwrap();
+        store.register_output_source(turn, &source).unwrap();
+        store
+            .output_provider_terminal(turn, "thread", "turn", "completed")
+            .unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("canary"), "private fixture").unwrap();
+        fs::rename(&out, source.join("saved-output")).unwrap();
+        symlink(&outside, &out).unwrap();
+        assert!(store.retain_files(turn, &out).is_err());
+        store.record_turn_finished(turn, "failed", None).unwrap();
+        assert_eq!(
+            store.turn_status(turn).unwrap().as_deref(),
+            Some("completed")
+        );
+        assert!(source.join("saved-output/answer").exists());
+        let archive_parent = dir.path().join("archive-parent");
+        symlink(&outside, &archive_parent).unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE produced_outputs SET archive_path=?2,expires_at='2000' WHERE turn_id=?1",
+                params![turn, archive_parent.join("canary").to_string_lossy()],
+            )
+            .unwrap();
+        assert!(store.expire_outputs().is_err());
+        assert!(source.exists());
+        assert_eq!(
+            fs::read_to_string(outside.join("canary")).unwrap(),
+            "private fixture"
+        );
+        assert_eq!(
+            store.turn_status(turn).unwrap().as_deref(),
+            Some("completed")
         );
     }
 }
