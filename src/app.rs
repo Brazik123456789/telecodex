@@ -240,6 +240,9 @@ impl App {
         if config.telegram.activity_send_v1 {
             telegram.require_activity_send_protocol().await?;
         }
+        if config.telegram.delivery_v1 {
+            telegram.require_delivery_protocol().await?;
+        }
         let handy_model_dir = detect_handy_parakeet_model_dir();
         let session_defaults = SessionDefaults::from(&config.codex);
         let store = Store::open(

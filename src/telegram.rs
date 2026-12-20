@@ -24,6 +24,7 @@ pub struct TelegramClient {
     api_base: String,
     outbound: Arc<OutboundRateLimiter>,
     activity_send_v1: Arc<AtomicBool>,
+    delivery_v1: Arc<AtomicBool>,
 }
 
 const TELEGRAM_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -73,6 +74,7 @@ impl TelegramClient {
             api_base: api_base.trim_end_matches('/').to_string(),
             outbound: Arc::new(OutboundRateLimiter::default()),
             activity_send_v1: Arc::new(AtomicBool::new(false)),
+            delivery_v1: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -107,6 +109,163 @@ impl TelegramClient {
             bail!("broker does not support question protocol v2");
         }
         Ok(())
+    }
+
+    pub async fn require_delivery_protocol(&self) -> Result<()> {
+        self.delivery_v1.store(false, Ordering::SeqCst);
+        let cap: serde_json::Value = self
+            .post::<(), serde_json::Value>("brazikaiDeliveryCapabilities", None)
+            .await?;
+        anyhow::ensure!(
+            cap.get("protocol").and_then(|v| v.as_str()) == Some("brazikai-delivery")
+                && cap.get("schema").and_then(|v| v.as_u64()) == Some(1)
+                && ["operation_receipts", "receipt_lookup", "file_uploads"]
+                    .iter()
+                    .all(|k| cap.get(k).and_then(|v| v.as_bool()) == Some(true)),
+            "broker does not support output delivery v1"
+        );
+        self.delivery_v1.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// One read-only reconciliation after a lost response. Absent is not proof
+    /// of no Telegram write and never authorizes another send.
+    async fn lookup_delivery_receipt(
+        &self,
+        proof: &crate::delivery::DeliveryProof,
+    ) -> Result<Message> {
+        let value: serde_json::Value = self
+            .post(
+                "brazikaiDeliveryReceipt",
+                Some(&serde_json::json!({"brazikai_delivery":proof})),
+            )
+            .await?;
+        anyhow::ensure!(
+            value.get("schema").and_then(|v| v.as_u64()) == Some(1)
+                && value.get("op_id").and_then(|v| v.as_str()) == Some(&proof.op_id)
+                && value.get("state").and_then(|v| v.as_str()) == Some("known"),
+            "output receipt remains unknown"
+        );
+        Ok(serde_json::from_value(
+            value
+                .get("message")
+                .cloned()
+                .context("output receipt missing message")?,
+        )?)
+    }
+
+    pub async fn deliver_artifact(
+        &self,
+        proof: &crate::delivery::DeliveryProof,
+        file: std::fs::File,
+        qualified: bool,
+    ) -> Result<Message> {
+        use sha2::{Digest, Sha256};
+        let manifest = proof
+            .file_manifest
+            .as_ref()
+            .context("missing output file manifest")?;
+        anyhow::ensure!(
+            proof.payload_sha256
+                == crate::activity_send::payload_sha256(
+                    &manifest.payload(proof.chat_id, proof.message_thread_id)
+                )?,
+            "output file descriptor changed after intent"
+        );
+        let bytes = crate::delivery::read_file(file, manifest.size)?;
+        anyhow::ensure!(
+            bytes.len() as u64 == manifest.size
+                && format!("{:x}", Sha256::digest(&bytes)) == manifest.sha256,
+            "output file changed after intent"
+        );
+        let mut form = Form::new().text("chat_id", proof.chat_id.to_string()).part(
+            manifest.field.clone(),
+            Part::bytes(bytes).file_name(manifest.filename.clone()),
+        );
+        if proof.message_thread_id > 0 {
+            form = form.text("message_thread_id", proof.message_thread_id.to_string());
+        }
+        if qualified {
+            anyhow::ensure!(
+                !proof.provider_thread_id.is_empty() && !proof.provider_turn_id.is_empty(),
+                "qualified output requires genuine provider identity"
+            );
+            anyhow::ensure!(
+                self.delivery_v1.load(Ordering::SeqCst),
+                "output delivery protocol not negotiated"
+            );
+            form = form.text("brazikai_delivery", serde_json::to_string(proof)?);
+        }
+        self.outbound.wait(proof.chat_id).await;
+        let url = format!("{}/bot{}/{}", self.api_base, self.token, proof.method);
+        let result = async {
+            let response = self
+                .http
+                .post(url)
+                .multipart(form)
+                .timeout(TELEGRAM_UPLOAD_TIMEOUT)
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)?;
+            anyhow::ensure!(response.status().is_success(), "output upload HTTP failure");
+            let body = response.text().await.map_err(reqwest::Error::without_url)?;
+            let response: ApiResponse<Message> = serde_json::from_str(&body)
+                .map_err(|_| anyhow::anyhow!("telegram {} JSON decode failed", proof.method))?;
+            anyhow::ensure!(response.ok, "output upload rejected");
+            response.result.context("output upload missing receipt")
+        }
+        .await;
+        match result {
+            Ok(message) => Ok(message),
+            Err(error) if qualified => self.lookup_delivery_receipt(proof).await.or(Err(error)),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub async fn unqualified_output(
+        &self,
+        method: &str,
+        chat: i64,
+        public: &serde_json::Value,
+    ) -> Result<Message> {
+        self.post_outbound(chat, method, Some(public)).await
+    }
+
+    pub async fn deliver_output(
+        &self,
+        proof: &crate::delivery::DeliveryProof,
+        public: &serde_json::Value,
+        qualified: bool,
+    ) -> Result<Message> {
+        anyhow::ensure!(
+            proof.payload_sha256 == crate::activity_send::payload_sha256(public)?,
+            "output payload changed after intent"
+        );
+        let mut body = public.clone();
+        if qualified {
+            anyhow::ensure!(
+                !proof.provider_thread_id.is_empty() && !proof.provider_turn_id.is_empty(),
+                "qualified output requires genuine provider identity"
+            );
+            anyhow::ensure!(
+                self.delivery_v1.load(Ordering::SeqCst),
+                "output delivery protocol not negotiated"
+            );
+            body.as_object_mut()
+                .context("output payload is not object")?
+                .insert("brazikai_delivery".into(), serde_json::to_value(proof)?);
+        }
+        let result = self
+            .post_outbound(proof.chat_id, &proof.method, Some(&body))
+            .await;
+        match result {
+            Ok(message) => Ok(message),
+            Err(error) if qualified => match self.lookup_delivery_receipt(proof).await {
+                Ok(message) => Ok(message),
+                Err(_) => Err(error),
+            },
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn require_activity_send_protocol(&self) -> Result<()> {
@@ -274,86 +433,6 @@ impl TelegramClient {
 
         self.post("answerCallbackQuery", Some(&Payload { callback_query_id }))
             .await
-    }
-
-    pub async fn send_photo(
-        &self,
-        chat_id: i64,
-        message_thread_id: Option<i64>,
-        path: &std::path::Path,
-        file_name: &str,
-        mime_type: Option<&str>,
-    ) -> Result<Message> {
-        self.post_multipart_message(
-            "sendPhoto",
-            chat_id,
-            message_thread_id,
-            "photo",
-            path,
-            file_name,
-            mime_type,
-        )
-        .await
-    }
-
-    pub async fn send_document(
-        &self,
-        chat_id: i64,
-        message_thread_id: Option<i64>,
-        path: &std::path::Path,
-        file_name: &str,
-        mime_type: Option<&str>,
-    ) -> Result<Message> {
-        self.post_multipart_message(
-            "sendDocument",
-            chat_id,
-            message_thread_id,
-            "document",
-            path,
-            file_name,
-            mime_type,
-        )
-        .await
-    }
-
-    pub async fn send_audio(
-        &self,
-        chat_id: i64,
-        message_thread_id: Option<i64>,
-        path: &std::path::Path,
-        file_name: &str,
-        mime_type: Option<&str>,
-    ) -> Result<Message> {
-        self.post_multipart_message(
-            "sendAudio",
-            chat_id,
-            message_thread_id,
-            "audio",
-            path,
-            file_name,
-            mime_type,
-        )
-        .await
-    }
-
-    pub async fn send_video(
-        &self,
-        chat_id: i64,
-        message_thread_id: Option<i64>,
-        path: &std::path::Path,
-        file_name: &str,
-        mime_type: Option<&str>,
-    ) -> Result<Message> {
-        self.post_multipart_message(
-            "sendVideo",
-            chat_id,
-            message_thread_id,
-            "video",
-            path,
-            file_name,
-            mime_type,
-        )
-        .await
     }
 
     pub async fn create_forum_topic(&self, chat_id: i64, name: &str) -> Result<ForumTopic> {
@@ -820,111 +899,6 @@ impl TelegramClient {
         let parsed: ApiResponse<R> = serde_json::from_str(&body)
             .map_err(|_| anyhow::anyhow!("telegram {method} JSON decode failed"))?;
         if !parsed.ok {
-            return Err(TelegramError {
-                status,
-                description: parsed
-                    .description
-                    .unwrap_or_else(|| "telegram api error".to_string())
-                    .replace(&self.token, "[redacted]"),
-                retry_after: parsed
-                    .parameters
-                    .and_then(|parameters| parameters.retry_after),
-            }
-            .into());
-        }
-
-        parsed
-            .result
-            .ok_or_else(|| anyhow::anyhow!("telegram {method} returned ok without result"))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn post_multipart_message(
-        &self,
-        method: &str,
-        chat_id: i64,
-        message_thread_id: Option<i64>,
-        file_field: &str,
-        path: &std::path::Path,
-        file_name: &str,
-        mime_type: Option<&str>,
-    ) -> Result<Message> {
-        let bytes = tokio::fs::read(path)
-            .await
-            .with_context(|| format!("failed to read upload file {}", path.display()))?;
-        self.outbound.wait(chat_id).await;
-        let url = format!("{}/bot{}/{}", self.api_base, self.token, method);
-        let part = if let Some(mime_type) = mime_type {
-            match Part::bytes(bytes.clone())
-                .file_name(file_name.to_string())
-                .mime_str(mime_type)
-            {
-                Ok(part) => part,
-                Err(_) => Part::bytes(bytes).file_name(file_name.to_string()),
-            }
-        } else {
-            Part::bytes(bytes).file_name(file_name.to_string())
-        };
-
-        let mut form = Form::new()
-            .text("chat_id", chat_id.to_string())
-            .part(file_field.to_string(), part);
-        if let Some(thread_id) = message_thread_id {
-            form = form.text("message_thread_id", thread_id.to_string());
-        }
-
-        let response = self
-            .http
-            .post(url)
-            .multipart(form)
-            .timeout(TELEGRAM_UPLOAD_TIMEOUT)
-            .send()
-            .await
-            .map_err(reqwest::Error::without_url)
-            .with_context(|| format!("telegram {method} multipart request failed"))?;
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .map_err(reqwest::Error::without_url)
-            .with_context(|| format!("telegram {method} response body failed"))?;
-
-        if !status.is_success() {
-            let parsed = serde_json::from_str::<ApiResponse<Message>>(&body).ok();
-            if let Some(parsed) = parsed {
-                if let Some(parameters) = parsed.parameters {
-                    if let Some(retry_after) = parameters.retry_after {
-                        self.outbound.backoff(chat_id, retry_after).await;
-                    }
-                    return Err(TelegramError {
-                        status,
-                        description: parsed
-                            .description
-                            .unwrap_or_else(|| "telegram api error".to_string())
-                            .replace(&self.token, "[redacted]"),
-                        retry_after: parameters.retry_after,
-                    }
-                    .into());
-                }
-            }
-            return Err(TelegramError {
-                status,
-                description: body.replace(&self.token, "[redacted]"),
-                retry_after: None,
-            }
-            .into());
-        }
-
-        let parsed: ApiResponse<Message> = serde_json::from_str(&body)
-            .map_err(|_| anyhow::anyhow!("telegram {method} JSON decode failed"))?;
-        if !parsed.ok {
-            if let Some(retry_after) = parsed
-                .parameters
-                .as_ref()
-                .and_then(|parameters| parameters.retry_after)
-            {
-                self.outbound.backoff(chat_id, retry_after).await;
-            }
             return Err(TelegramError {
                 status,
                 description: parsed
@@ -1977,8 +1951,33 @@ pub(crate) mod tests {
         assert!(error.to_string().contains("getMe JSON decode failed"));
         let file = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(file.path(), "synthetic upload").unwrap();
+        use sha2::{Digest, Sha256};
+        let manifest = crate::delivery::FileManifest {
+            field: "document".into(),
+            filename: "fixture.txt".into(),
+            size: 16,
+            sha256: format!("{:x}", Sha256::digest(b"synthetic upload")),
+        };
+        let proof = crate::delivery::DeliveryProof {
+            schema: 1,
+            op_id: "fixture-op".into(),
+            session_id: 1,
+            turn_id: 2,
+            native_instance_id: "fixture-instance".into(),
+            provider_thread_id: "thread".into(),
+            provider_turn_id: "turn".into(),
+            item_id: "artifact:fixture.txt".into(),
+            chunk_index: 0,
+            revision: 0,
+            method: "sendDocument".into(),
+            chat_id: 100,
+            message_thread_id: 7,
+            payload_sha256: crate::activity_send::payload_sha256(&manifest.payload(100, 7))
+                .unwrap(),
+            file_manifest: Some(manifest),
+        };
         let error = client
-            .send_document(100, Some(7), file.path(), "fixture.txt", None)
+            .deliver_artifact(&proof, std::fs::File::open(file.path()).unwrap(), false)
             .await
             .unwrap_err();
         assert!(!format!("{error:#}").contains(token));

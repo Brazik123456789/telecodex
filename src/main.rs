@@ -5,6 +5,7 @@ mod codex_history;
 mod commands;
 mod config;
 mod conversation_control;
+mod delivery;
 mod group;
 mod limits;
 mod models;
@@ -37,6 +38,7 @@ async fn main() -> Result<()> {
                 "prepared_material_steer_protocols":[1], "prepared_material_steer_default":0,
                 "question_protocols":[2], "question_protocol_default":1,
                 "activity_send_protocols":[1], "activity_send_default":0,
+                "delivery_protocols":[1], "delivery_default":0,
                 "question_retention_protocols":[1], "question_retention_default":0,
                 "question_retention_maintenance_stop":1,
                 "conversation_catalog_protocols":[1], "conversation_catalog_default":0,

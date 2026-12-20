@@ -34,6 +34,9 @@ Completed output waits for Telegram retry_after and retries publication within a
 bounded budget. Only acknowledged permanent messages can be committed. Partial
 multi-chunk delivery reuses acknowledged message IDs rather than sending duplicates.
 
+See [durable output delivery](../../docs/durable-output-delivery.md) for separate
+provider/delivery facts, bounded archives and the opt-in broker receipt protocol.
+
 Use the synthetic loopback suites in tests/ to qualify these boundaries without
 live Telegram or model calls. Integration failures must be reproduced before a
 fix is accepted; format/lint success alone does not establish delivery correctness.

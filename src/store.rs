@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod delivery;
 pub mod groups;
 pub mod owner_stop;
 pub mod question_retention;
@@ -72,6 +73,7 @@ impl Store {
         store.init_question_schema()?;
         store.init_question_retention_schema()?;
         store.init_activity_send_schema()?;
+        store.init_delivery_schema()?;
         store.init_group_schema()?;
         store.init_shared_dialog_schema()?;
         store.init_owner_stop_schema()?;
@@ -80,6 +82,8 @@ impl Store {
         store.recover_shared_dialogs()?;
         store.backfill_question_retention_origin()?;
         store.recover_activity_send_ops()?;
+        store.recover_delivery_ops()?;
+        store.expire_outputs()?;
         // A restart does not authorize replaying a partially dispatched turn.
         // Keep its input available and surface uncertainty for a human retry.
         {
@@ -920,6 +924,12 @@ impl Store {
         let now = now_string();
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
+        let provider_completed: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM produced_outputs WHERE turn_id=?1 AND provider_state='completed')",[turn_id],|r|r.get(0))?;
+        let status = if provider_completed {
+            "completed"
+        } else {
+            status
+        };
         tx.execute(
             "UPDATE turns
              SET status = ?2, assistant_text = COALESCE(?3, assistant_text), completed_at = ?4

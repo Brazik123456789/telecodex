@@ -589,7 +589,7 @@ def scenario(mode):
                             target_id = payload['message_id']
                         permanent[target_id] = html.unescape(payload['text'])
                         outbound.append((method, target_id, permanent[target_id]))
-                    result = {'message_id': target_id, 'chat': {'id': 100, 'type': 'private'}}
+                    result = {'message_id': target_id, 'chat': {'id': 100, 'type': 'private'}, 'message_thread_id': payload.get('message_thread_id', 7)}
                 else:
                     result = True
                 data = json.dumps({'ok': True, 'result': result}).encode()
@@ -652,7 +652,7 @@ import_desktop_history=false
                             break
                     if stream_ended and rows and rows[0][1] == 'undetermined':
                         with lock:
-                            failure_published = any('Turn failed:' in text for text in permanent.values())
+                            failure_published = any('Не удалось подтвердить состояние запроса.' in text for text in permanent.values())
                         if failure_published:
                             break
                     if retain_commentary and rows == [(1, 'settled', 1)]:
@@ -700,7 +700,7 @@ import_desktop_history=false
                 assert len(rows) == 1 and rows[0][1] == 'undetermined', rows
                 with lock:
                     assert commentary[0] in permanent.values()
-                    assert any('Turn failed:' in text for text in permanent.values())
+                    assert any('Не удалось подтвердить состояние запроса.' in text for text in permanent.values())
                 print(json.dumps({'scenario': mode, 'success_not_fabricated': True, 'input_preserved': True, 'exit': process.returncode}), flush=True)
                 return
             if broker_material:
@@ -714,7 +714,7 @@ import_desktop_history=false
                 print(json.dumps({'scenario':mode,'native_turns':1,'attachment_downloads':len(downloads),'commands_not_executed':True,'replay_not_redispatched':True}),flush=True)
                 return
             if retain_commentary:
-                assert rows == [(1, 'settled', 1)], (mode, rows, {'empty_rejected':empty_rejected,'failures':[text for text in permanent.values() if text.startswith('Turn failed:')]}, err)
+                assert rows == [(1, 'settled', 1)], (mode, rows, {'empty_rejected':empty_rejected,'failures':[text for text in permanent.values() if text.startswith('Не удалось подтвердить состояние запроса.')]}, err)
                 assert not empty_rejected, (mode,empty_rejected)
                 with lock:
                     messages = [text for text in permanent.values()

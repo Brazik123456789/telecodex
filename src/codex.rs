@@ -47,6 +47,38 @@ pub struct RunSummary {
     pub assistant_text: String,
     pub stderr_text: String,
 }
+pub const BROKER_HOLD_MESSAGE: &str =
+    "Запрос сохранён. Передача приостановлена; проверьте /status. Повторять задачу не нужно.";
+pub const UNKNOWN_EXECUTION_MESSAGE: &str =
+    "Не удалось подтвердить состояние запроса. Проверьте /status; пока не отправляйте его заново.";
+#[derive(Debug)]
+struct ProviderFailure {
+    diagnostic: String,
+    safe_hold: bool,
+}
+impl std::fmt::Display for ProviderFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.diagnostic)
+    }
+}
+impl std::error::Error for ProviderFailure {}
+pub fn user_failure_message(error: &anyhow::Error) -> &'static str {
+    if error
+        .downcast_ref::<ProviderFailure>()
+        .is_some_and(|e| e.safe_hold)
+    {
+        BROKER_HOLD_MESSAGE
+    } else {
+        UNKNOWN_EXECUTION_MESSAGE
+    }
+}
+fn rpc_failure(error: &RpcError) -> ProviderFailure {
+    ProviderFailure {
+        diagnostic: format_rpc_error(error),
+        safe_hold: error.message == BROKER_HOLD_MESSAGE,
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct AvailableModel {
     pub id: String,
@@ -62,6 +94,8 @@ pub enum CodexEvent {
     /// Explicit same-thread/current-turn work; never inferred from unscoped text.
     QualifiedWork,
     CommentaryPublished,
+    /// Completed native item identity survives delivery and restart.
+    OutputItem(crate::delivery::OutputItem),
     TurnEnded,
     ProviderTerminal {
         thread: String,
@@ -89,6 +123,7 @@ pub enum CodexEvent {
         request: UserInputRequest,
         closed: CancellationToken,
     },
+    UserInputPending(NativeRequestId),
     UserInputClosed(NativeRequestId),
     UserInputAnswered(NativeRequestId),
 }
@@ -627,6 +662,7 @@ where
     let mut steering_open = true;
     let mut cancel_deadline: Option<Instant> = None;
     let mut turn_error: Option<String> = None;
+    let mut safe_broker_hold = false;
     let mut cancelled = false;
     let mut turn_completed = false;
     let mut assistant_message_completed = false;
@@ -702,7 +738,7 @@ where
               RpcMessage::Response{id,result,error}=>{
                 if id==turn_request_id{
                     if let Some(error)=error{
-                        turn_error=Some(format_rpc_error(&error));
+                        safe_broker_hold=error.message==BROKER_HOLD_MESSAGE;turn_error=Some(format_rpc_error(&error));
                         break;
                     }
                     if let Some(turn_id)=result.as_ref().and_then(|v|v.get("turn")).and_then(|t|t.get("id")).and_then(Value::as_str){
@@ -804,7 +840,11 @@ where
     summary.stderr_text = process.shutdown().await?;
     let _ = on_event(CodexEvent::TransportClosed).await?;
     if let Some(error) = turn_error {
-        bail!("{error}");
+        return Err(ProviderFailure {
+            diagnostic: error,
+            safe_hold: safe_broker_hold,
+        }
+        .into());
     }
     if cancelled && !turn_completed {
         bail!("codex turn cancelled");
@@ -1126,10 +1166,28 @@ where
                         }
                         *assistant_message_completed = true;
                         summary.assistant_text = text.clone();
-                        let event = match item.get("phase").and_then(Value::as_str) {
-                            Some("commentary") => CodexEvent::CommentaryCompleted(text),
-                            Some("final_answer") => CodexEvent::FinalAnswerCompleted(text),
-                            _ => CodexEvent::AssistantText(text),
+                        let event = if let (Some(thread), Some(turn), Some(id)) = (
+                            summary.codex_thread_id.as_deref(),
+                            active_turn_id.as_deref(),
+                            item.get("id").and_then(Value::as_str),
+                        ) {
+                            CodexEvent::OutputItem(crate::delivery::OutputItem {
+                                thread: thread.into(),
+                                turn: turn.into(),
+                                item: id.into(),
+                                phase: item
+                                    .get("phase")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("unknown")
+                                    .into(),
+                                text,
+                            })
+                        } else {
+                            match item.get("phase").and_then(Value::as_str) {
+                                Some("commentary") => CodexEvent::CommentaryCompleted(text),
+                                Some("final_answer") => CodexEvent::FinalAnswerCompleted(text),
+                                _ => CodexEvent::AssistantText(text),
+                            }
                         };
                         let _ = on_event(event).await?;
                         if exact_work_scope
@@ -1257,7 +1315,7 @@ where
     loop {
         tokio::select! {
           _=cancel.cancelled()=>{terminate_child(&mut child).await; let _=stderr_task.await; bail!("codex turn cancelled");}
-          next_line=stdout_lines.next_line()=>{match next_line.context("reading codex stdout failed")?{Some(line)=>{if let Some(event)=parse_exec_event(&line)?{match &event{CodexEvent::ThreadStarted(thread_id)=>summary.codex_thread_id=Some(thread_id.clone()),CodexEvent::AssistantText(text)|CodexEvent::CommentaryCompleted(text)|CodexEvent::FinalAnswerCompleted(text)=>summary.assistant_text=text.clone(),CodexEvent::QualifiedWork|CodexEvent::CommentaryPublished|CodexEvent::TurnEnded|CodexEvent::ProviderTerminal{..}|CodexEvent::TransportClosed|CodexEvent::BeforeProviderWrite{..}|CodexEvent::RuntimeState(_)|CodexEvent::FinalAnswerStarted|CodexEvent::Progress(_)|CodexEvent::ApprovalRequest(_)|CodexEvent::UserInputRequest { .. }|CodexEvent::UserInputClosed(_)|CodexEvent::UserInputAnswered(_)=>{}} let _ = on_event(event).await?;}},None=>break,}}
+          next_line=stdout_lines.next_line()=>{match next_line.context("reading codex stdout failed")?{Some(line)=>{if let Some(event)=parse_exec_event(&line)?{match &event{CodexEvent::ThreadStarted(thread_id)=>summary.codex_thread_id=Some(thread_id.clone()),CodexEvent::AssistantText(text)|CodexEvent::CommentaryCompleted(text)|CodexEvent::FinalAnswerCompleted(text)=>summary.assistant_text=text.clone(),CodexEvent::OutputItem(_)|CodexEvent::QualifiedWork|CodexEvent::CommentaryPublished|CodexEvent::TurnEnded|CodexEvent::ProviderTerminal{..}|CodexEvent::TransportClosed|CodexEvent::BeforeProviderWrite{..}|CodexEvent::RuntimeState(_)|CodexEvent::FinalAnswerStarted|CodexEvent::Progress(_)|CodexEvent::ApprovalRequest(_)|CodexEvent::UserInputRequest { .. }|CodexEvent::UserInputPending(_)|CodexEvent::UserInputClosed(_)|CodexEvent::UserInputAnswered(_)=>{}} let _ = on_event(event).await?;}},None=>break,}}
         }
     }
     let status = child.wait().await.context("waiting for codex failed")?;
@@ -1270,6 +1328,7 @@ where
             bail!("codex exited with status {status}: {}", summary.stderr_text);
         }
     }
+    summary.terminal_completed = true;
     Ok(summary)
 }
 
@@ -1905,7 +1964,7 @@ impl AppServerProcess {
                         continue;
                     }
                     if let Some(error) = error {
-                        bail!("{}", format_rpc_error(&error));
+                        return Err(rpc_failure(&error).into());
                     }
                     return Ok(result.unwrap_or(Value::Null));
                 }
@@ -3179,5 +3238,49 @@ while True:
                 .count(),
             1
         );
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn review_process_success_preserves_genuine_thread_without_inventing_turn_identity() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("fake-review");
+        std::fs::write(&fake,r#"#!/bin/sh
+printf '%s\n' '{"type":"thread.started","thread_id":"genuine-review-thread"}' '{"type":"item.completed","item":{"id":"review-item","type":"agent_message","text":"review result"}}'
+"#).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let summary = run_review_turn(
+            CommandSpec {
+                program: fake,
+                args: vec![],
+                current_dir: Some(dir.path().into()),
+            },
+            CancellationToken::new(),
+            |_| async { Ok(CodexEventOutcome::None) },
+        )
+        .await
+        .unwrap();
+        assert!(summary.terminal_completed);
+        assert_eq!(
+            summary.codex_thread_id.as_deref(),
+            Some("genuine-review-thread")
+        );
+        assert_eq!(summary.assistant_text, "review result");
+    }
+    #[test]
+    fn provider_failure_keeps_private_code_data_and_only_whitelisted_human_ui() {
+        let error = RpcError {
+            code: Some(-12345),
+            message: BROKER_HOLD_MESSAGE.into(),
+            data: Some(json!({"private_contract":"diagnostic-only"})),
+        };
+        let failure: anyhow::Error = rpc_failure(&error).into();
+        assert_eq!(user_failure_message(&failure), BROKER_HOLD_MESSAGE);
+        assert!(format!("{failure:#}").contains("code -12345"));
+        assert!(format!("{failure:#}").contains("private_contract"));
+        assert!(!user_failure_message(&failure).contains("12345"));
+        assert!(!user_failure_message(&failure).contains("private_contract"));
+        let arbitrary = anyhow!("untrusted upstream text with opaque code/data");
+        assert_eq!(user_failure_message(&arbitrary), UNKNOWN_EXECUTION_MESSAGE);
     }
 }

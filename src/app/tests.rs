@@ -92,6 +92,7 @@ fn sample_config(db_path: PathBuf, default_cwd: PathBuf) -> Config {
             question_retention_issuer_provider: None,
             activity_indicator: false,
             activity_send_v1: false,
+            delivery_v1: false,
             activity_provider: Default::default(),
             activity_host: Default::default(),
             trusted_broker: false,
@@ -1776,7 +1777,7 @@ fn detects_commands_that_require_codex_auth() {
 }
 
 #[tokio::test]
-async fn upload_failure_marks_turn_failed_and_cleanup_still_runs() {
+async fn upload_failure_preserves_completed_and_retained_files() {
     let tmp = NamedTempFile::new().unwrap();
     let store = Store::open(tmp.path(), &[100], &sample_defaults()).unwrap();
     let session = store
@@ -1799,8 +1800,19 @@ async fn upload_failure_marks_turn_failed_and_cleanup_still_runs() {
         kind: AttachmentKind::Text,
         transcript: None,
     };
+    let output = turn_root.join("out");
+    std::fs::create_dir_all(&output).unwrap();
+    std::fs::write(output.join("answer.txt"), "produced answer").unwrap();
+    let archive = attachment_dir.path().join("archive");
+    store
+        .register_output(turn_id, session.id, &archive)
+        .unwrap();
+    store
+        .output_provider_terminal(turn_id, "thread-123", "provider-turn", "completed")
+        .unwrap();
+    store.retain_files(turn_id, &output).unwrap();
     let summary = crate::codex::RunSummary {
-        terminal_completed: false,
+        terminal_completed: true,
         codex_thread_id: Some("thread-123".to_string()),
         assistant_text: "answer".to_string(),
         stderr_text: String::new(),
@@ -1832,16 +1844,17 @@ async fn upload_failure_marks_turn_failed_and_cleanup_still_runs() {
     assert!(result.is_err());
     assert_eq!(
         store.turn_status(turn_id).unwrap().as_deref(),
-        Some("failed")
+        Some("completed")
     );
     assert!(!attachment_path.exists());
     assert!(!turn_root.exists());
+    assert_eq!(
+        std::fs::read_to_string(archive.join("answer.txt")).unwrap(),
+        "produced answer"
+    );
     assert!(
-        failure_messages
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|message| message.contains("upload failed"))
+        failure_messages.lock().unwrap().is_empty(),
+        "delivery failure must not reflush output"
     );
 }
 
