@@ -48,6 +48,17 @@ pub(crate) enum ActivityOutboundError {
     Dispatched(anyhow::Error),
 }
 
+/// Produced only from the actual response to one scoped edit probe, never error text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActivityPresence {
+    Present,
+    Absent,
+    Unknown,
+}
+
+pub(crate) const ACTIVITY_WORKING_HTML: &str =
+    r#"<tg-emoji emoji-id="5240044552785515211">💬</tg-emoji>"#;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ActivityDeferral {
     QueueTimeout,
@@ -694,6 +705,71 @@ impl TelegramClient {
         .await
     }
 
+    /// One bounded positive probe of an already acknowledged activity message.
+    /// A generic anyhow/TelegramError never supplies presence evidence.
+    pub(crate) async fn probe_activity_message(
+        &self,
+        mut request: EditMessageText,
+        topic_id: i64,
+        cancel: &CancellationToken,
+        before_write: impl FnOnce(&mut EditMessageText) -> Result<()>,
+    ) -> ActivityPresence {
+        let chat = request.chat_id;
+        let message = request.message_id;
+        if chat == 0 || message <= 0 || topic_id < 0 {
+            return ActivityPresence::Unknown;
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return ActivityPresence::Unknown,
+            ready = tokio::time::timeout(ACTIVITY_QUEUE_DEADLINE,self.outbound.wait(chat)) => {
+                if ready.is_err() { return ActivityPresence::Unknown; }
+            }
+        }
+        if cancel.is_cancelled()
+            || before_write(&mut request).is_err()
+            || request.chat_id != chat
+            || request.message_id != message
+            || request.parse_mode != "HTML"
+            || cancel.is_cancelled()
+        {
+            return ActivityPresence::Unknown;
+        }
+        let response = self
+            .http
+            .post(format!(
+                "{}/bot{}/editMessageText",
+                self.api_base, self.token
+            ))
+            .json(&request)
+            .timeout(ACTIVITY_HTTP_DEADLINE)
+            .send()
+            .await;
+        let Ok(response) = response else {
+            return ActivityPresence::Unknown;
+        };
+        let status = response.status();
+        let Ok(body) = response.text().await else {
+            return ActivityPresence::Unknown;
+        };
+        // Keep malformed or reflected private data out of diagnostic error chains.
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) else {
+            return ActivityPresence::Unknown;
+        };
+        // A probe never turns a rate rejection into presence evidence, but its
+        // actual typed response must pace all outbound traffic just like post_activity.
+        if status == StatusCode::TOO_MANY_REQUESTS && value["ok"] == false {
+            if let Some(retry_after) = value
+                .get("parameters")
+                .and_then(|v| serde_json::from_value::<ResponseParameters>(v.clone()).ok())
+                .and_then(|parameters| parameters.retry_after)
+            {
+                self.outbound.backoff(chat, retry_after).await;
+            }
+        }
+        classify_activity_presence(status, &value, &request, topic_id)
+    }
+
     /// Scope is created by the activity owner before cancellation/mutex wait.
     pub(crate) fn begin_activity_cleanup(&self, chat_id: i64) -> ActivityCleanupLease {
         self.outbound.cleanup_lease(chat_id, ACTIVITY_HTTP_DEADLINE)
@@ -922,6 +998,59 @@ impl TelegramClient {
             .result
             .ok_or_else(|| anyhow::anyhow!("telegram {method} returned ok without result"))
     }
+}
+
+fn classify_activity_presence(
+    status: StatusCode,
+    response: &serde_json::Value,
+    request: &EditMessageText,
+    topic: i64,
+) -> ActivityPresence {
+    use serde_json::json;
+    if status == StatusCode::OK && response["ok"] == true {
+        let message = &response["result"];
+        if serde_json::from_value::<Message>(message.clone()).is_err() {
+            return ActivityPresence::Unknown;
+        }
+        let entities = message
+            .get("entities")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        let (expected_text, expected_entities) = if request.text == ACTIVITY_WORKING_HTML {
+            (
+                "💬",
+                json!([{"type":"custom_emoji","offset":0,"length":2,"custom_emoji_id":"5240044552785515211"}]),
+            )
+        } else if !request.text.contains(['<', '>', '&']) {
+            (request.text.as_str(), json!([]))
+        } else {
+            return ActivityPresence::Unknown;
+        };
+        if message["message_id"] == request.message_id
+            && message.pointer("/chat/id") == Some(&json!(request.chat_id))
+            && message
+                .get("message_thread_id")
+                .cloned()
+                .unwrap_or_else(|| json!(0))
+                == topic
+            && message["text"] == expected_text
+            && entities == expected_entities
+        {
+            return ActivityPresence::Present;
+        }
+    }
+    if status == StatusCode::BAD_REQUEST && response["ok"] == false && response["error_code"] == 400
+    {
+        match response["description"].as_str() {
+            Some(
+                "Bad Request: message is not modified"
+                | "Bad Request: message is not modified: specified new message content and reply markup are exactly the same as a current content and reply markup of the message",
+            ) => return ActivityPresence::Present,
+            Some("Bad Request: message to edit not found") => return ActivityPresence::Absent,
+            _ => {}
+        }
+    }
+    ActivityPresence::Unknown
 }
 
 #[derive(Debug)]
@@ -2442,5 +2571,215 @@ mod activity_outbound_tests {
         assert!(matches!(result, Err(ActivityOutboundError::Dispatched(_))));
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(server.join().unwrap().len(), 1);
+    }
+    #[tokio::test]
+    async fn activity_positive_probe_uses_actual_http_status_and_exact_message_content_entities() {
+        use serde_json::json;
+        let good = json!({"ok":true,"result":{"message_id":11,"chat":{"id":-11,"type":"supergroup"},"message_thread_id":7,"text":"💬","entities":[{"type":"custom_emoji","offset":0,"length":2,"custom_emoji_id":"5240044552785515211"}]}});
+        let mut cases = vec![
+            (200, good.clone(), ActivityPresence::Present),
+            (
+                400,
+                json!({"ok":false,"error_code":400,"description":"Bad Request: message is not modified"}),
+                ActivityPresence::Present,
+            ),
+            (
+                400,
+                json!({"ok":false,"error_code":400,"description":"Bad Request: message to edit not found"}),
+                ActivityPresence::Absent,
+            ),
+            (
+                200,
+                json!({"ok":true,"result":true}),
+                ActivityPresence::Unknown,
+            ),
+            (
+                200,
+                json!("malformed Message body"),
+                ActivityPresence::Unknown,
+            ),
+            (
+                403,
+                json!({"ok":false,"error_code":400,"description":"Bad Request: message is not modified"}),
+                ActivityPresence::Unknown,
+            ),
+            (
+                200,
+                json!({"ok":false,"error_code":400,"description":"Bad Request: message to edit not found"}),
+                ActivityPresence::Unknown,
+            ),
+            (
+                400,
+                json!({"ok":false,"error_code":403,"description":"Bad Request: message is not modified"}),
+                ActivityPresence::Unknown,
+            ),
+            (
+                400,
+                json!({"ok":false,"description":"Bad Request: message is not modified"}),
+                ActivityPresence::Unknown,
+            ),
+            (
+                400,
+                json!({"ok":false,"error_code":400,"description":"Bad Request: message can't be edited"}),
+                ActivityPresence::Unknown,
+            ),
+            (
+                502,
+                json!({"ok":false,"error_code":400,"description":"Bad Request: message to edit not found"}),
+                ActivityPresence::Unknown,
+            ),
+        ];
+        for (field, value) in [
+            ("message_id", json!(12)),
+            ("chat", json!({"id":-11})),
+            ("chat", json!({"id":-12,"type":"supergroup"})),
+            ("message_thread_id", json!(8)),
+            ("text", json!("wrong")),
+            ("entities", json!([])),
+            (
+                "entities",
+                json!([{"type":"custom_emoji","offset":0,"length":2,"custom_emoji_id":"wrong"}]),
+            ),
+        ] {
+            let mut bad = good.clone();
+            bad["result"][field] = value;
+            cases.push((200, bad, ActivityPresence::Unknown));
+        }
+        for (status, response, expected) in cases {
+            let (api, server) = crate::telegram::tests::serve_api(vec![(status, response)]);
+            let client = TelegramClient::new("synthetic".into(), api);
+            let result = client
+                .probe_activity_message(
+                    EditMessageText::html(-11, 11, ACTIVITY_WORKING_HTML.into()),
+                    7,
+                    &CancellationToken::new(),
+                    |_| Ok(()),
+                )
+                .await;
+            assert_eq!(result, expected);
+            let calls = server.join().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert!(calls[0].0.contains("editMessageText"));
+            assert_eq!(calls[0].1["chat_id"], -11);
+            assert_eq!(calls[0].1["message_id"], 11);
+        }
+        let (api, server) = crate::telegram::tests::serve_api(vec![]);
+        server.join().unwrap();
+        assert_eq!(
+            TelegramClient::new("synthetic".into(), api)
+                .probe_activity_message(
+                    EditMessageText::html(-11, 11, ACTIVITY_WORKING_HTML.into()),
+                    7,
+                    &CancellationToken::new(),
+                    |_| Ok(())
+                )
+                .await,
+            ActivityPresence::Unknown
+        );
+    }
+    #[tokio::test]
+    async fn activity_probe_429_preserves_global_backoff_for_probe_and_final_send() {
+        use serde_json::json;
+        let http_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = http_count.clone();
+        let (api, server) = crate::telegram::tests::serve_api_before_reply(
+            vec![
+                (
+                    429,
+                    json!({"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":60}}),
+                ),
+                (
+                    200,
+                    json!({"ok":true,"result":{"message_id":11,"chat":{"id":1,"type":"private"},"message_thread_id":2,"text":"💬","entities":[{"type":"custom_emoji","offset":0,"length":2,"custom_emoji_id":"5240044552785515211"}]}}),
+                ),
+                (
+                    200,
+                    json!({"ok":true,"result":{"message_id":12,"chat":{"id":2,"type":"private"},"text":"Useful final answer"}}),
+                ),
+            ],
+            move |_| {
+                observed.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        let client = TelegramClient::new("synthetic".into(), api);
+        let cancel = CancellationToken::new();
+        let before = Instant::now();
+        assert_eq!(
+            client
+                .probe_activity_message(
+                    EditMessageText::html(1, 11, ACTIVITY_WORKING_HTML.into()),
+                    2,
+                    &cancel,
+                    |_| Ok(())
+                )
+                .await,
+            ActivityPresence::Unknown
+        );
+        {
+            let state = client.outbound.state.lock().unwrap();
+            let four_seconds = before + Duration::from_secs(4);
+            let server_deadline = before + Duration::from_secs(60);
+            assert!(state.rate.next_available_at(1, four_seconds) >= server_deadline);
+            assert!(
+                state.rate.next_available_at(2, four_seconds) >= server_deadline,
+                "probe retry_after must reach the global limiter, including another chat's final answer"
+            );
+        }
+        let dispatches = std::sync::atomic::AtomicUsize::new(0);
+        let mut next_probe = Box::pin(client.probe_activity_message(
+            EditMessageText::html(1, 11, ACTIVITY_WORKING_HTML.into()),
+            2,
+            &cancel,
+            |_| {
+                dispatches.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        ));
+        let mut final_send =
+            Box::pin(client.send_message(SendMessage::html(2, None, "Useful final answer".into())));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut next_probe)
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut final_send)
+                .await
+                .is_err()
+        );
+        assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            http_count.load(Ordering::SeqCst),
+            1,
+            "neither waiter may start HTTP before the server deadline"
+        );
+        // Elapse only the recorded limiter deadline to keep this a bounded test.
+        // All HTTP responses/receipts are real loopback IO, never fake-clock IO.
+        {
+            let mut state = client.outbound.state.lock().unwrap();
+            state.rate.next_global_at = Some(Instant::now());
+            state.rate.next_chat_at.insert(1, Instant::now());
+        }
+        client.outbound.changed.notify_waiters();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), next_probe)
+                .await
+                .unwrap(),
+            ActivityPresence::Present
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), final_send)
+                .await
+                .unwrap()
+                .unwrap()
+                .message_id,
+            12
+        );
+        assert_eq!(dispatches.load(Ordering::SeqCst), 1);
+        let calls = server.join().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(calls[0].0.contains("editMessageText"));
+        assert!(calls[1].0.contains("editMessageText"));
+        assert!(calls[2].0.contains("sendMessage"));
     }
 }

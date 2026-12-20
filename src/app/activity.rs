@@ -1,10 +1,10 @@
 //! Cosmetic turn UI only: never starts, retries or resumes provider work.
 use super::*;
 use crate::config::{ActivityHost, ActivityProvider};
-use crate::telegram::{ActivityCleanupLease, ActivityOutboundError};
+use crate::telegram::{ActivityCleanupLease, ActivityOutboundError, ActivityPresence};
 
 // Fixed trusted HTML for the qualified bot, never derived from user input.
-const WORKING_HTML: &str = r#"<tg-emoji emoji-id="5240044552785515211">💬</tg-emoji>"#;
+const WORKING_HTML: &str = crate::telegram::ACTIVITY_WORKING_HTML;
 
 const TICK: Duration = Duration::from_secs(4);
 const REANCHOR: Duration = Duration::from_secs(18);
@@ -39,6 +39,11 @@ struct AnchorSignal {
     wake: tokio::sync::Notify,
 }
 
+struct DeleteRecovery {
+    message: i64,
+    ready_at: Instant,
+}
+
 pub(super) struct Activity {
     shared: Arc<AppShared>,
     key: SessionKey,
@@ -53,6 +58,10 @@ pub(super) struct Activity {
     anchor_at: Instant,
     backoff: Option<Instant>,
     disabled: bool,
+    // Only a known qualified receipt after uncertain Delete is recoverable.
+    // Fatal storage and unknown Send never acquire this capability.
+    delete_recovery: Option<DeleteRecovery>,
+    probe_budget: u8,
 }
 
 #[derive(Clone)]
@@ -127,10 +136,21 @@ impl ActivityHandle {
         let result = tokio::time::timeout(IO_DEADLINE, async {
             let mut activity = self.state.lock().await;
             let safe = activity.cleanup_anchor(&lease).await;
-            safe && !activity.disabled
+            (
+                safe && !activity.disabled,
+                activity.delete_recovery.is_some(),
+            )
         })
         .await;
-        if !matches!(result, Ok(true)) {
+        let recoverable = match result {
+            Ok((true, _)) => return,
+            Ok((false, recoverable)) => recoverable,
+            Err(_) => self
+                .state
+                .try_lock()
+                .is_ok_and(|activity| activity.delete_recovery.is_some()),
+        };
+        if !recoverable {
             self.anchor_signal.status.lock().unwrap().fenced = true;
         }
     }
@@ -196,6 +216,8 @@ impl Activity {
             anchor_at: Instant::now(),
             backoff: None,
             disabled: false,
+            delete_recovery: None,
+            probe_budget: 2,
         }));
         let task_cancel = cancel.clone();
         let state = activity.clone();
@@ -262,14 +284,40 @@ impl Activity {
     async fn cleanup_anchor(&mut self, lease: &ActivityCleanupLease) -> bool {
         // Cleanup is cosmetic. Keep the durable receipt on failure for startup recovery.
         if let Some(message) = self.message {
+            let already_uncertain = self
+                .delete_recovery
+                .as_ref()
+                .is_some_and(|r| r.message == message);
+            let eligible = self.shared.config.telegram.activity_send_v1
+                && (!self.disabled || already_uncertain)
+                && !self.anchor_signal.lifetime.is_cancelled()
+                && !self.anchor_signal.status.lock().unwrap().terminal;
+            if eligible {
+                self.mark_uncertain_delete(message);
+            }
+            let mut pre_http_reject = false;
             let cleanup = async {
-                if matches!(
-                    self.shared
+                let deleted = if already_uncertain {
+                    false
+                } else {
+                    match self
+                        .shared
                         .telegram
                         .delete_activity_cleanup(lease, message)
-                        .await,
-                    Ok(true)
-                ) {
+                        .await
+                    {
+                        Ok(true) => true,
+                        Err(
+                            ActivityOutboundError::NotDispatched(_)
+                            | ActivityOutboundError::Deferred(_),
+                        ) => {
+                            pre_http_reject = true;
+                            false
+                        }
+                        _ => false,
+                    }
+                };
+                if deleted {
                     true
                 } else {
                     let _ = self
@@ -285,8 +333,12 @@ impl Activity {
                 }
             };
             if !matches!(tokio::time::timeout(IO_DEADLINE, cleanup).await, Ok(true)) {
+                if pre_http_reject && !already_uncertain {
+                    self.delete_recovery = None;
+                }
                 return false;
             }
+            self.delete_recovery = None;
             let retired = if self.shared.config.telegram.activity_send_v1 {
                 self.shared
                     .store
@@ -295,7 +347,11 @@ impl Activity {
                 self.shared.store.activity_clear(self.turn_id)
             };
             if retired.is_err() {
+                self.disabled = true;
                 return false;
+            }
+            if eligible {
+                self.disabled = false;
             }
             self.message = None;
         }
@@ -311,16 +367,20 @@ impl Activity {
             if status.suspended {
                 if !status.final_published
                     || !status.continuation
-                    || self.disabled
-                    || self.message.is_some()
+                    || (self.delete_recovery.is_none() && (self.disabled || self.message.is_some()))
                 {
                     return;
                 }
-                self.cancel = self.anchor_signal.lifetime.child_token();
-                *self.anchor_signal.segment.lock().unwrap() = self.cancel.clone();
-                status.suspended = false;
-                status.continuation = false;
+                if self.delete_recovery.is_none() {
+                    self.cancel = self.anchor_signal.lifetime.child_token();
+                    *self.anchor_signal.segment.lock().unwrap() = self.cancel.clone();
+                    status.suspended = false;
+                    status.continuation = false;
+                }
             }
+        }
+        if self.delete_recovery.is_some() && !self.recover_delete().await {
+            return;
         }
         if self.disabled
             || self.current_phase() == Phase::Stopped
@@ -358,7 +418,8 @@ impl Activity {
                     return;
                 }
                 _ => {
-                    // Dispatched/false/unknown deletion still fences replacement.
+                    // No replacement without a separate typed positive proof.
+                    self.mark_uncertain_delete(message);
                     self.disabled = true;
                     return;
                 }
@@ -533,6 +594,112 @@ impl Activity {
                 self.disabled = true;
             }
         }
+    }
+
+    fn mark_uncertain_delete(&mut self, message: i64) {
+        if self.shared.config.telegram.activity_send_v1 {
+            self.delete_recovery = Some(DeleteRecovery {
+                message,
+                ready_at: Instant::now() + TICK,
+            });
+        }
+    }
+
+    fn recovery_allowed(&self) -> bool {
+        let status = self.anchor_signal.status.lock().unwrap();
+        !status.terminal
+            && !status.fenced
+            && !self.anchor_signal.lifetime.is_cancelled()
+            && (!status.suspended || (status.final_published && status.continuation))
+            && self.current_phase() != Phase::Stopped
+    }
+
+    /// Present retains the same marker. Absent permits one Send only after exact durable CAS.
+    async fn recover_delete(&mut self) -> bool {
+        let Some(recovery) = &self.delete_recovery else {
+            return false;
+        };
+        if recovery.ready_at > Instant::now() || self.probe_budget == 0 || !self.recovery_allowed()
+        {
+            return false;
+        }
+        let message = recovery.message;
+        if self.message != Some(message) {
+            self.delete_recovery = None;
+            self.disabled = true;
+            return false;
+        }
+        self.probe_budget -= 1;
+        let cancel = self.anchor_signal.lifetime.child_token();
+        let phase = self.phase.clone();
+        let signal = self.anchor_signal.clone();
+        let config = &self.shared.config.telegram;
+        let mut sent = None;
+        let result = self
+            .shared
+            .telegram
+            .probe_activity_message(
+                EditMessageText::html(
+                    self.key.chat_id,
+                    message,
+                    text(config, self.current_phase(), 0),
+                ),
+                self.key.thread_id,
+                &cancel,
+                |request| {
+                    let status = signal.status.lock().unwrap();
+                    anyhow::ensure!(
+                        !status.terminal
+                            && !status.fenced
+                            && (!status.suspended
+                                || (status.final_published && status.continuation)),
+                        "activity probe held"
+                    );
+                    let current = *phase.lock().unwrap();
+                    anyhow::ensure!(current != Phase::Stopped, "activity probe stopped");
+                    request.text = text(config, current, 0);
+                    sent = Some(request.text.clone());
+                    Ok(())
+                },
+            )
+            .await;
+        if !self.recovery_allowed() || cancel.is_cancelled() {
+            return false;
+        }
+        if result == ActivityPresence::Unknown {
+            self.delete_recovery.as_mut().unwrap().ready_at = Instant::now() + TICK;
+            return false;
+        }
+        if result == ActivityPresence::Absent {
+            if self
+                .shared
+                .store
+                .retire_activity_anchor(self.turn_id, self.key, message)
+                .is_err()
+            {
+                self.delete_recovery = None;
+                self.disabled = true;
+                return false;
+            }
+            self.message = None;
+            self.last_text.clear();
+        } else {
+            self.last_text = sent.expect("positive probe follows HTTP preparation");
+            self.backoff = Some(Instant::now() + TICK);
+            self.anchor_signal
+                .urgent
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        self.delete_recovery = None;
+        self.disabled = false;
+        let mut status = self.anchor_signal.status.lock().unwrap();
+        if status.suspended {
+            self.cancel = self.anchor_signal.lifetime.child_token();
+            *self.anchor_signal.segment.lock().unwrap() = self.cancel.clone();
+            status.suspended = false;
+            status.continuation = false;
+        }
+        result == ActivityPresence::Absent
     }
 
     fn defer_undispatched(&mut self, proof: Option<&crate::activity_send::ActivitySendProof>) {
@@ -767,6 +934,8 @@ mod tests {
                 anchor_at: Instant::now(),
                 backoff: None,
                 disabled: false,
+                delete_recovery: None,
+                probe_budget: 2,
             },
             dir,
             server,
@@ -795,6 +964,279 @@ mod tests {
             .await
             .unwrap();
     }
+    fn uncertain_delete() -> (u16, serde_json::Value) {
+        (502, serde_json::json!({"ok":false}))
+    }
+    fn probe_absent() -> (u16, serde_json::Value) {
+        (
+            400,
+            serde_json::json!({"ok":false,"error_code":400,"description":"Bad Request: message to edit not found"}),
+        )
+    }
+    fn allow_probe(a: &mut Activity) {
+        a.delete_recovery.as_mut().unwrap().ready_at = Instant::now();
+    }
+    fn urgent(a: &Activity) {
+        a.anchor_signal
+            .urgent
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    fn activity_handle(a: Activity) -> ActivityHandle {
+        ActivityHandle {
+            anchor_signal: a.anchor_signal.clone(),
+            telegram: a.shared.telegram.clone(),
+            chat_id: a.key.chat_id,
+            phase: a.phase.clone(),
+            cancel: a.anchor_signal.lifetime.clone(),
+            state: Arc::new(Mutex::new(a)),
+        }
+    }
+
+    #[tokio::test]
+    async fn activity_delete_probe_present_keeps_marker_until_new_confirmed_delete() {
+        let (mut a, _dir, server) = fixture_protocol(
+            vec![
+                delivered_custom_emoji(11),
+                uncertain_delete(),
+                delivered_custom_emoji(11),
+                deleted(),
+                delivered_custom_emoji(12),
+                deleted(),
+            ],
+            true,
+        )
+        .await;
+        a.tick().await;
+        urgent(&a);
+        a.tick().await;
+        assert!(a.disabled && a.delete_recovery.is_some());
+        a.tick().await; // Backoff: no probe, no blind Delete/Send.
+        allow_probe(&mut a);
+        a.tick().await;
+        assert_eq!(a.message, Some(11));
+        assert!(!a.disabled);
+        assert_eq!(send_ops(&a).len(), 1);
+        a.backoff = None;
+        a.tick().await;
+        assert_eq!(a.message, Some(12));
+        assert_eq!(send_ops(&a).len(), 2);
+        a.stop().await;
+        let calls = server.join().unwrap();
+        assert_eq!(calls.len(), 8);
+        assert!(calls[4].0.contains("editMessageText"));
+        assert!(calls[5].0.contains("deleteMessage"));
+        assert_eq!(calls[5].1["message_id"], 11);
+    }
+    #[tokio::test]
+    async fn activity_delete_probe_absent_retires_exact_receipt_before_one_replacement() {
+        let (mut a, _dir, server) = fixture_protocol(
+            vec![
+                delivered_custom_emoji(11),
+                uncertain_delete(),
+                probe_absent(),
+                delivered_custom_emoji(12),
+                deleted(),
+            ],
+            true,
+        )
+        .await;
+        a.tick().await;
+        urgent(&a);
+        a.tick().await;
+        allow_probe(&mut a);
+        a.tick().await;
+        assert_eq!(a.message, Some(12));
+        assert_eq!(send_ops(&a).len(), 2);
+        for _ in 0..5 {
+            a.tick().await;
+        }
+        a.stop().await;
+        let calls = server.join().unwrap();
+        assert_eq!(calls.len(), 7);
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(method, _)| method.contains("sendMessage"))
+                .count(),
+            2
+        );
+        assert!(calls[4].0.contains("editMessageText"));
+        assert!(calls[5].0.contains("sendMessage"));
+    }
+    #[tokio::test]
+    async fn activity_delete_probe_unknown_is_bounded_and_never_blind_retries_delete_or_send() {
+        let (mut a, _dir, server) = fixture_protocol(
+            vec![
+                delivered_custom_emoji(11),
+                uncertain_delete(),
+                delivered(11),
+                (
+                    403,
+                    serde_json::json!({"ok":false,"error_code":403,"description":"Forbidden"}),
+                ),
+            ],
+            true,
+        )
+        .await;
+        a.tick().await;
+        urgent(&a);
+        a.tick().await;
+        for _ in 0..2 {
+            allow_probe(&mut a);
+            a.tick().await;
+        }
+        assert_eq!(a.probe_budget, 0);
+        assert!(a.disabled);
+        assert_eq!(a.message, Some(11));
+        for _ in 0..20 {
+            allow_probe(&mut a);
+            a.tick().await;
+        }
+        assert_eq!(send_ops(&a).len(), 1);
+        let calls = server.join().unwrap();
+        assert_eq!(calls.len(), 6);
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(m, _)| m.contains("deleteMessage"))
+                .count(),
+            1
+        );
+    }
+    #[tokio::test]
+    async fn activity_delete_probe_absent_retire_failure_never_replaces() {
+        for stale in [false, true] {
+            let (mut a, _dir, server) = fixture_protocol(
+                vec![
+                    delivered_custom_emoji(11),
+                    uncertain_delete(),
+                    probe_absent(),
+                ],
+                true,
+            )
+            .await;
+            a.tick().await;
+            urgent(&a);
+            a.tick().await;
+            let conn = rusqlite::Connection::open(&a.shared.config.db_path).unwrap();
+            if stale {
+                conn.execute("UPDATE activity_messages SET message_id=999", [])
+                    .unwrap();
+            } else {
+                conn.execute_batch("CREATE TRIGGER reject_retire BEFORE DELETE ON activity_messages BEGIN SELECT RAISE(ABORT,'storage fixture'); END;").unwrap();
+            }
+            allow_probe(&mut a);
+            a.tick().await;
+            assert!(a.disabled);
+            assert_eq!(a.message, Some(11));
+            assert_eq!(send_ops(&a).len(), 1);
+            for _ in 0..5 {
+                a.tick().await;
+            }
+            assert_eq!(server.join().unwrap().len(), 5);
+        }
+    }
+    #[tokio::test]
+    async fn activity_delete_probe_terminal_during_positive_response_cannot_rearm_or_replace() {
+        let holder = Arc::new(StdMutex::new(None::<Arc<AnchorSignal>>));
+        let response_holder = holder.clone();
+        let (mut a, _dir, server) = fixture_before_reply(
+            vec![
+                delivered_custom_emoji(11),
+                uncertain_delete(),
+                probe_absent(),
+            ],
+            true,
+            move |index| {
+                if index == 4 {
+                    let guard = response_holder.lock().unwrap();
+                    let signal = guard.as_ref().unwrap();
+                    signal.status.lock().unwrap().terminal = true;
+                    signal.lifetime.cancel();
+                }
+            },
+        )
+        .await;
+        *holder.lock().unwrap() = Some(a.anchor_signal.clone());
+        a.tick().await;
+        urgent(&a);
+        a.tick().await;
+        allow_probe(&mut a);
+        a.tick().await;
+        assert!(a.disabled);
+        assert_eq!(a.message, Some(11));
+        assert_eq!(send_ops(&a).len(), 1);
+        a.tick().await;
+        assert_eq!(server.join().unwrap().len(), 5);
+    }
+    #[tokio::test]
+    async fn activity_final_delete_probe_requires_final_publication_and_qualified_continuation() {
+        let (mut a, _dir, server) = fixture_protocol(
+            vec![
+                delivered_custom_emoji(11),
+                uncertain_delete(),
+                delivered(11),
+                probe_absent(),
+                delivered_custom_emoji(12),
+                deleted(),
+            ],
+            true,
+        )
+        .await;
+        a.tick().await;
+        let handle = activity_handle(a);
+        handle.suspend_for_final().await;
+        assert!(!handle.anchor_signal.status.lock().unwrap().fenced);
+        {
+            let mut a = handle.state.lock().await;
+            allow_probe(&mut a);
+            a.tick().await;
+            assert_eq!(a.probe_budget, 2);
+        }
+        handle.final_published();
+        {
+            let mut a = handle.state.lock().await;
+            a.tick().await;
+            assert_eq!(a.probe_budget, 2);
+        }
+        handle.qualified_work();
+        {
+            let mut a = handle.state.lock().await;
+            a.tick().await;
+            assert_eq!(a.message, Some(12));
+            assert_eq!(send_ops(&a).len(), 2);
+        }
+        handle.stop().await;
+        handle.qualified_work();
+        handle.final_published();
+        handle.state.lock().await.tick().await;
+        assert_eq!(server.join().unwrap().len(), 8);
+    }
+    #[tokio::test]
+    async fn activity_unknown_send_and_storage_fence_never_gain_delete_recovery() {
+        let (mut a, _dir, server) = fixture_protocol(vec![uncertain_delete()], true).await;
+        a.tick().await;
+        assert!(a.disabled);
+        assert!(a.delete_recovery.is_none());
+        for _ in 0..20 {
+            a.tick().await;
+        }
+        assert_eq!(send_ops(&a)[0].1, "unknown");
+        assert_eq!(server.join().unwrap().len(), 3);
+        let (mut a, _dir, server) =
+            fixture_protocol(vec![delivered_custom_emoji(11), deleted()], true).await;
+        a.tick().await;
+        rusqlite::Connection::open(&a.shared.config.db_path).unwrap().execute_batch("CREATE TRIGGER reject_retire BEFORE DELETE ON activity_messages BEGIN SELECT RAISE(ABORT,'storage fixture'); END;").unwrap();
+        urgent(&a);
+        a.tick().await;
+        assert!(a.disabled);
+        assert!(a.delete_recovery.is_none());
+        for _ in 0..20 {
+            a.tick().await;
+        }
+        assert_eq!(server.join().unwrap().len(), 4);
+    }
+
     #[tokio::test]
     async fn qualified_replacement_queue_timeout_recovers_once_without_http_or_new_proof() {
         let (mut a, _dir, server) = fixture_protocol(
