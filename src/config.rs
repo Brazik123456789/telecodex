@@ -52,6 +52,9 @@ pub struct TelegramConfig {
     /// Require qualified per-Send activity intent on a trusted broker only.
     #[serde(default)]
     pub activity_send_v1: bool,
+    /// Durable output receipts from a separately qualified trusted broker.
+    #[serde(default)]
+    pub delivery_v1: bool,
     #[serde(default)]
     pub activity_provider: ActivityProvider,
     #[serde(default)]
@@ -310,6 +313,9 @@ impl TelegramConfig {
         if self.conversation_catalog_attach_released && !self.conversation_catalog_v1 {
             bail!("conversation_catalog_attach_released requires conversation_catalog_v1");
         }
+        if self.delivery_v1 && !self.trusted_broker {
+            bail!("delivery_v1 requires trusted_broker");
+        }
         if self.activity_send_v1 && (!self.trusted_broker || !self.activity_indicator) {
             bail!("activity_send_v1 requires trusted_broker and activity_indicator");
         }
@@ -560,6 +566,20 @@ fn find_vendored_codex_exe(wrapper_path: &Path) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delivery_v1_is_default_off_and_requires_explicit_loopback_trust() {
+        let legacy: TelegramConfig = toml::from_str("bot_token='synthetic'").unwrap();
+        assert!(!legacy.delivery_v1);
+        for (trusted, url, accepted) in [
+            (false, "http://127.0.0.1:2999", false),
+            (true, "https://example.invalid", false),
+            (true, "http://127.0.0.1:2999", true),
+        ] {
+            let config:TelegramConfig=toml::from_str(&format!("bot_token='synthetic'\ndelivery_v1=true\ntrusted_broker={trusted}\napi_base='{url}'")).unwrap();
+            assert_eq!(config.validate_broker_endpoint().is_ok(), accepted);
+        }
+    }
 
     #[test]
     fn activity_send_v1_requires_explicit_trusted_activity_profile() {

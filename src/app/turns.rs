@@ -51,7 +51,26 @@ pub(super) async fn process_turn(
         }
     }
     let turn_workspace = prepare_turn_workspace(&session, turn_id)?;
+    let archive_dir = session
+        .cwd
+        .join(".telecodex")
+        .join("outputs")
+        .join(format!("{turn_id}-{}", Uuid::now_v7()));
+    if let Err(error) = shared
+        .store
+        .register_output(turn_id, session.id, &archive_dir)
+    {
+        finish_pre_codex_turn_failure(&shared, &session, turn_id, &error)?;
+        return finish_turn_cleanup(
+            &queued.request.attachments,
+            &turn_workspace.root,
+            Err(error),
+        );
+    }
 
+    shared
+        .store
+        .register_output_source(turn_id, &turn_workspace.root)?;
     let cancel = CancellationToken::new();
     *cancel_slot.lock().expect("cancel mutex poisoned") = Some(cancel.clone());
     let mut chat_action_task = if shared.config.telegram.activity_indicator {
@@ -133,6 +152,7 @@ pub(super) async fn process_turn(
         )
         .await?
     };
+    sink.lock().await.turn_id = Some(turn_id);
     let _activity_task = if shared.config.telegram.activity_indicator {
         let (activity, task) =
             super::activity::Activity::start(shared.clone(), session.key, turn_id, cancel.clone())
@@ -193,10 +213,24 @@ pub(super) async fn process_turn(
         .codex
         .clone()
         .with_exact_existing_resume(catalog_bound);
+    // A bounded ordered UI consumer owns delivery. Provider notifications never
+    // await its HTTP calls or mutex. Authorization/question IO remains awaited.
+    let (ui_tx, mut ui_rx) = mpsc::channel::<CodexEvent>(128);
+    let ui_sink = sink.clone();
+    let ui_shared = shared.clone();
+    let ui_task = tokio::spawn(async move {
+        while let Some(event) = ui_rx.recv().await {
+            let mut current = ui_sink.lock().await;
+            if let Err(error) = current.handle_event(event).await {
+                current.hold_delivery();
+                let _ = ui_shared.store.output_delivery_state(turn_id, "unknown");
+                tracing::warn!("output delivery held for turn {turn_id}: {error:#}");
+            }
+        }
+    });
     let run =
         runner
             .run_turn(&session, &runtime_request, cancel.clone(), steer_rx, {
-                let sink = sink.clone();
                 let shared = shared.clone();
                 let approval_cancel = cancel.clone();
                 let requester_user_id = authority_owner;
@@ -204,13 +238,26 @@ pub(super) async fn process_turn(
                 let session_key = session.key;
                 let question_update_id=queued.update_id;
                 let preserve_thread_binding = queued.request.review_mode.is_none();
+                let ui_tx=ui_tx.clone();
                 move |event| {
-                    let sink = sink.clone();
+                    let ui_tx = ui_tx.clone();
                     let shared = shared.clone();
                     let cancel = approval_cancel.clone();
                     async move {
                         match event {
-                            CodexEvent::ProviderTerminal{thread,turn,status}=>{if let Err(error)=shared.store.record_owner_stop_terminal(turn_id,&thread,&turn,&status){tracing::warn!("stop terminal journal unavailable: {error:#}");}Ok(CodexEventOutcome::None)}
+                            CodexEvent::ProviderTerminal{thread,turn,status}=>{
+                                shared.store.output_provider_terminal(turn_id,&thread,&turn,&status)?;
+                                if let Err(error)=shared.store.record_owner_stop_terminal(turn_id,&thread,&turn,&status){tracing::warn!("stop terminal journal unavailable: {error:#}");}
+                                Ok(CodexEventOutcome::None)
+                            }
+                            CodexEvent::OutputItem(item)=>{
+                                match shared.store.retain_item(turn_id,&item) {
+                                    Ok(true)=>{if ui_tx.try_send(CodexEvent::OutputItem(item)).is_err(){let _=shared.store.output_delivery_state(turn_id,"held_queue");}},
+                                    Ok(false)=>{},
+                                    Err(error)=>{let _=shared.store.output_delivery_state(turn_id,"held_retention");tracing::warn!("output retention held: {error:#}");},
+                                }
+                                Ok(CodexEventOutcome::None)
+                            }
                             CodexEvent::TransportClosed=>{if let Err(error)=shared.store.record_owner_stop_quiesced(turn_id){tracing::warn!("stop quiescence journal unavailable: {error:#}");}Ok(CodexEventOutcome::None)}
                             CodexEvent::BeforeProviderWrite{kind,thread_id,question_update_id:steer_update,request_id}=>{
                                 let update=if kind==crate::question_retention::DispatchKind::Start {question_update_id}else{steer_update};
@@ -232,25 +279,11 @@ pub(super) async fn process_turn(
                                         ).await;
                                     }
                                 }
-                                sink.lock()
-                                    .await
-                                    .handle_event(CodexEvent::ThreadStarted(thread_id))
-                                    .await?;
+                                let _=ui_tx.try_send(CodexEvent::ThreadStarted(thread_id));
                                 Ok(CodexEventOutcome::None)
                             }
                             CodexEvent::ApprovalRequest(request) => {
-                                sink.lock().await.activity_phase(super::activity::Phase::Waiting).await;
-                                if let Err(error) = sink
-                                    .lock()
-                                    .await
-                                    .set_progress(approval_waiting_text(request.kind))
-                                    .await
-                                {
-                                    tracing::debug!(
-                                        "failed to update approval progress for {:?}: {error:#}",
-                                        session_key
-                                    );
-                                }
+                                let _=ui_tx.try_send(CodexEvent::RuntimeState(crate::codex::RuntimeState::Waiting));
                                 let decision = request_telegram_approval(
                                     shared,
                                     session_key.chat_id,
@@ -260,7 +293,7 @@ pub(super) async fn process_turn(
                                     cancel,
                                 )
                                 .await?;
-                                sink.lock().await.activity_phase(super::activity::Phase::Running).await;
+                                let _=ui_tx.try_send(CodexEvent::RuntimeState(crate::codex::RuntimeState::Running));
                                 Ok(CodexEventOutcome::Approval(decision))
                             }
                             CodexEvent::UserInputRequest {
@@ -269,8 +302,7 @@ pub(super) async fn process_turn(
                                 closed,
                             } => {
                                 if group_member_turn { anyhow::bail!("Групповой запрос ответа удержан: ответ должен дать владелец, поддержка member-started question ещё не квалифицирована. Участник не получает полномочий ответа."); }
-                                sink.lock().await.activity_waiting.insert(format!("{id:?}"));
-                                sink.lock().await.activity_phase(super::activity::Phase::Waiting).await;
+                                let _=ui_tx.try_send(CodexEvent::UserInputPending(id.clone()));
                                 let receiver = questions::begin_dialogue(
                                     shared,
                                     session_key,
@@ -284,7 +316,7 @@ pub(super) async fn process_turn(
                                 Ok(CodexEventOutcome::UserInput(receiver))
                             }
                             CodexEvent::UserInputClosed(id) => {
-                                sink.lock().await.activity_answered(&id).await;
+                                let _=ui_tx.try_send(CodexEvent::UserInputAnswered(id.clone()));
                                 shared.store.resolve_question_answers(turn_id, &id, false)?;
                                 shared.pending_questions_v2.lock().await.retain(|_,p|p.turn!=turn_id || p.request_id!=id);
                                 shared.pending_questions.lock().await.retain(|_, p| {
@@ -293,12 +325,21 @@ pub(super) async fn process_turn(
                                 Ok(CodexEventOutcome::None)
                             }
                             CodexEvent::UserInputAnswered(id) => {
-                                sink.lock().await.activity_answered(&id).await;
+                                let _=ui_tx.try_send(CodexEvent::UserInputAnswered(id.clone()));
                                 shared.store.resolve_question_answers(turn_id, &id, true)?;
                                 Ok(CodexEventOutcome::None)
                             }
+                            CodexEvent::AssistantText(text) if text.len()>1024*1024 => {
+                                let _=shared.store.output_delivery_state(turn_id,"held_retention");
+                                Ok(CodexEventOutcome::None)
+                            }
+                            CodexEvent::Progress(mut text) => {
+                                if text.len()>4096 {let mut end=4096;while !text.is_char_boundary(end){end-=1;}text.truncate(end);}
+                                let _=ui_tx.try_send(CodexEvent::Progress(text));
+                                Ok(CodexEventOutcome::None)
+                            }
                             other => {
-                                sink.lock().await.handle_event(other).await?;
+                                if ui_tx.try_send(other).is_err(){let _=shared.store.output_delivery_state(turn_id,"held_queue");}
                                 Ok(CodexEventOutcome::None)
                             }
                         }
@@ -319,6 +360,20 @@ pub(super) async fn process_turn(
         run.await
     };
 
+    if queued.request.review_mode.is_some() {
+        if let Ok(summary) = &run_result {
+            if summary.terminal_completed {
+                shared
+                    .store
+                    .output_review_completed(turn_id, summary.codex_thread_id.as_deref())?;
+            }
+        }
+    }
+    shared.store.output_execution_ended(turn_id)?;
+    drop(ui_tx);
+    // Provider already reached its own result; delivery cannot cancel it.
+    let retained_files = shared.store.retain_files(turn_id, &turn_workspace.out_dir);
+    let _ = ui_task.await;
     shared
         .pending_questions
         .lock()
@@ -341,6 +396,13 @@ pub(super) async fn process_turn(
         match run_result {
             Ok(summary) => {
                 shared.store.set_session_busy(session.key, false)?;
+                if !summary.terminal_completed {
+                    shared.store.record_turn_finished(turn_id,"failed",Some(&summary.assistant_text))?;
+                    let error=anyhow!("Provider terminal remains unknown; saved output is retained and the task will not be replayed.");
+                    shared.store.output_delivery_state(turn_id,"held_provider_unknown")?;
+                    finish_failed_turn(&shared.store,turn_id,&sink,"failed",&error,None).await?;
+                    return Err(error);
+                }
                 let sink_for_success = sink.clone();
                 let sink_for_failure = sink.clone();
                 let result = finalize_foreground_turn(
@@ -352,7 +414,9 @@ pub(super) async fn process_turn(
                         summary: &summary,
                     },
                     || async {
-                        send_generated_artifacts(&shared, &session, &turn_workspace.out_dir).await
+                        anyhow::ensure!(!sink.lock().await.legacy_delivery_held,"legacy output transport is uncertain; no artifact send");
+                        let out=retained_files.as_ref().map_err(|error|anyhow!("output archive unavailable: {error:#}"))?;
+                        send_generated_artifacts(&shared, &session, turn_id, out).await
                     },
                     || async move { sink_for_success.lock().await.finish(None).await },
                     |message| async move { sink_for_failure.lock().await.finish(Some(message)).await },
@@ -364,6 +428,12 @@ pub(super) async fn process_turn(
                 result
             }
             Err(error) => {
+                if shared.store.output_provider_completed(turn_id)? {
+                    shared.store.set_session_busy(session.key,false)?;
+                    shared.store.record_turn_finished(turn_id,"completed",None)?;
+                    shared.store.output_delivery_state(turn_id,"held_transport")?;
+                    return Err(error);
+                }
                 let known_stop=shared.store.owner_stop_state(turn_id)?;
                 let status = if known_stop.as_deref()==Some("failed") {"failed"} else if error.to_string().contains("cancelled") {
                     "cancelled"
@@ -383,12 +453,27 @@ pub(super) async fn process_turn(
     }
     .await;
 
+    if let Err(error) = &final_result {
+        shared
+            .store
+            .record_output_diagnostic(turn_id, &format!("{error:#}"))?;
+    }
+    shared
+        .store
+        .finish_output_delivery(turn_id, final_result.is_ok())?;
     shared.question_turn_changed.notify_waiters();
-    finish_turn_cleanup(
-        &queued.request.attachments,
-        &turn_workspace.root,
-        final_result,
-    )
+    if retained_files.is_err() {
+        // Storage failures preserve the source workspace for diagnosis/recovery.
+        // No artifact IO or automatic replay is authorized from this fallback.
+        tracing::warn!("output archive failed; preserving source workspace for turn {turn_id}");
+        final_result
+    } else {
+        finish_turn_cleanup(
+            &queued.request.attachments,
+            &turn_workspace.root,
+            final_result,
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -516,17 +601,28 @@ where
         context
             .store
             .set_last_assistant_text(context.session.key, Some(&context.summary.assistant_text))?;
+        context.store.record_turn_finished(
+            context.turn_id,
+            if context.summary.terminal_completed {
+                "completed"
+            } else {
+                "failed"
+            },
+            Some(&context.summary.assistant_text),
+        )?;
         send_artifacts()
             .await
             .context("failed to deliver generated artifacts")?;
         finish_success()
             .await
             .context("failed to finalize Telegram turn message")?;
-        context.store.record_turn_finished(
-            context.turn_id,
-            "completed",
-            Some(&context.summary.assistant_text),
-        )?;
+        context
+            .store
+            .output_delivery_state(context.turn_id, "known")?;
+        anyhow::ensure!(
+            context.summary.terminal_completed,
+            "provider terminal remains unknown; output retained without replay"
+        );
         Ok(())
     }
     .await;
@@ -534,10 +630,9 @@ where
     if let Err(error) = success_result {
         context
             .store
-            .record_turn_finished(context.turn_id, "failed", None)?;
-        if let Err(finish_error) = finish_failure(format!("Turn failed: {error:#}")).await {
-            tracing::warn!("failed to report foreground turn failure: {finish_error:#}");
-        }
+            .output_delivery_state(context.turn_id, "unknown")?;
+        // Do not reflush pending output after an ambiguous publication.
+        drop(finish_failure);
         return Err(error);
     }
 
@@ -552,12 +647,14 @@ async fn finish_failed_turn(
     error: &anyhow::Error,
     recovery_note: Option<String>,
 ) -> Result<()> {
+    tracing::warn!("provider execution held for turn {turn_id}: {error:#}");
+    store.record_output_diagnostic(turn_id, &format!("{error:#}"))?;
     store.record_turn_finished(turn_id, status, None)?;
     let stop_state = store.owner_stop_state(turn_id)?;
     let mut message = match stop_state.as_deref() {
         Some("cancelled")=>"⏹ Текущая задача отменена. Можно отправить новый промпт в этом же диалоге. История сохранена; отмена не откатывает уже выполненные действия.".to_string(),
         Some("unknown")=>"❔ Остановка текущей задачи запрошена, но подтверждение отмены не получено. Автоматического повтора не будет; нужна сверка /status.".to_string(),
-        _=>format!("Turn {status}: {error:#}"),
+        _=>crate::codex::user_failure_message(error).to_string(),
     };
     if let Some(note) = recovery_note {
         message.push_str("\n\n");
@@ -713,6 +810,11 @@ struct LiveTurnSink {
     draft_id: Option<i64>,
     limits_inline: Option<String>,
     pending_text: String,
+    turn_id: Option<i64>,
+    output_item: Option<crate::delivery::OutputItem>,
+    delivery_held: bool,
+    legacy_delivery_held: bool,
+    acknowledged_chunks: std::collections::HashSet<usize>,
     has_assistant_text: bool,
     message_committed: bool,
     last_flushed_text: String,
@@ -733,6 +835,11 @@ impl LiveTurnSink {
             String::new()
         };
         Self {
+            turn_id: None,
+            output_item: None,
+            delivery_held: false,
+            legacy_delivery_held: false,
+            acknowledged_chunks: Default::default(),
             activity: None,
             activity_waiting: Default::default(),
             shared,
@@ -756,6 +863,11 @@ impl LiveTurnSink {
         draft_id: i64,
     ) -> Self {
         Self {
+            turn_id: None,
+            output_item: None,
+            delivery_held: false,
+            legacy_delivery_held: false,
+            acknowledged_chunks: Default::default(),
             activity: None,
             activity_waiting: Default::default(),
             shared,
@@ -796,6 +908,28 @@ impl LiveTurnSink {
     }
 
     async fn handle_event(&mut self, event: CodexEvent) -> Result<()> {
+        let event = if let CodexEvent::OutputItem(item) = event {
+            if self.output_item.is_some() {
+                self.messages.clear();
+                self.last_flushed_text.clear();
+            }
+            self.message_committed = false;
+            self.acknowledged_chunks.clear();
+            // Legacy unknown is still a whole transport fence; typed operations
+            // isolate a new item without authorizing any retry of the old one.
+            if self.shared.config.telegram.delivery_v1 && !self.legacy_delivery_held {
+                self.delivery_held = false;
+            }
+            let event = if item.phase == "commentary" {
+                CodexEvent::CommentaryCompleted(item.text.clone())
+            } else {
+                CodexEvent::FinalAnswerCompleted(item.text.clone())
+            };
+            self.output_item = Some(item);
+            event
+        } else {
+            event
+        };
         let final_completed = matches!(&event, CodexEvent::FinalAnswerCompleted(_));
         if matches!(&event, CodexEvent::FinalAnswerCompleted(_)) {
             if let Some(activity) = &self.activity {
@@ -803,6 +937,7 @@ impl LiveTurnSink {
             }
         }
         match event {
+            CodexEvent::OutputItem(_) => unreachable!(),
             CodexEvent::ProviderTerminal { .. } | CodexEvent::TransportClosed => return Ok(()),
             CodexEvent::TurnEnded => {
                 self.stop_activity().await;
@@ -865,9 +1000,7 @@ impl LiveTurnSink {
                 // than publishing a possible final delta above a live indicator.
                 // Activity stays visible while final deltas are composed. Publish only
                 // at the completed item boundary, after confirmed cosmetic cleanup.
-                if self.activity.is_some() {
-                    return Ok(());
-                }
+                return Ok(());
             }
             CodexEvent::CommentaryCompleted(text) | CodexEvent::FinalAnswerCompleted(text) => {
                 self.begin_next_message();
@@ -892,10 +1025,16 @@ impl LiveTurnSink {
             CodexEvent::ThreadStarted(thread_id) => {
                 tracing::debug!("codex thread started: {thread_id}");
             }
-            CodexEvent::BeforeProviderWrite { .. }
-            | CodexEvent::UserInputRequest { .. }
-            | CodexEvent::UserInputClosed(_)
-            | CodexEvent::UserInputAnswered(_) => {}
+            CodexEvent::UserInputPending(ref id) => {
+                self.activity_waiting.insert(format!("{id:?}"));
+                self.activity_phase(super::activity::Phase::Waiting).await;
+                return Ok(());
+            }
+            CodexEvent::UserInputClosed(ref id) | CodexEvent::UserInputAnswered(ref id) => {
+                self.activity_answered(id).await;
+                return Ok(());
+            }
+            CodexEvent::BeforeProviderWrite { .. } | CodexEvent::UserInputRequest { .. } => {}
             CodexEvent::ApprovalRequest(request) => {
                 if self.shared.config.telegram.show_unfinished_messages && !self.has_assistant_text
                 {
@@ -919,19 +1058,19 @@ impl LiveTurnSink {
 
     async fn finish(&mut self, final_error: Option<String>) -> Result<()> {
         self.stop_activity().await;
-        if self.message_committed {
-            if final_error.is_none() {
-                return Ok(());
-            }
-            self.begin_next_message();
-            self.pending_text.clear();
-        }
+        anyhow::ensure!(
+            !self.delivery_held,
+            "output delivery is uncertain; no finish reflush"
+        );
         if let Some(final_error) = final_error {
-            self.pending_text = if self.pending_text.trim().is_empty() {
-                final_error
-            } else {
-                format!("{}\n\n{}", self.pending_text, final_error)
-            };
+            // Failure UI is a new service message, never pending model output.
+            self.messages.clear();
+            self.last_flushed_text.clear();
+            self.message_committed = false;
+            self.output_item = None;
+            self.pending_text = final_error;
+        } else if self.message_committed {
+            return Ok(());
         }
         self.flush(true).await?;
         self.message_committed = self.last_flushed_text == self.pending_text;
@@ -967,6 +1106,10 @@ impl LiveTurnSink {
     }
 
     async fn flush_once(&mut self, force: bool) -> Result<bool> {
+        anyhow::ensure!(
+            !self.delivery_held,
+            "output delivery is uncertain; no resubmit"
+        );
         if (!force && !self.shared.config.telegram.show_unfinished_messages)
             || self.pending_text.trim().is_empty()
         {
@@ -1008,34 +1151,42 @@ impl LiveTurnSink {
             chunks.truncate(1);
         }
         for (idx, rendered) in chunks.iter().enumerate() {
+            if self.output_item.is_some() && self.acknowledged_chunks.contains(&idx) {
+                continue;
+            }
             let chunk = &rendered.plain;
             let html = rendered.html.clone();
             if let Some(existing) = self.messages.get(idx).cloned() {
-                if !self.edit_message(existing, chunk, &html).await? {
+                if !self.edit_message(existing, chunk, &html, idx).await? {
                     return Ok(false);
                 }
             } else {
+                let request = SendMessage::html(
+                    self.session_key.chat_id,
+                    Some(self.session_key.thread_id).filter(|value| *value != 0),
+                    html.clone(),
+                );
                 let result = self
-                    .shared
-                    .telegram
-                    .send_message(SendMessage::html(
-                        self.session_key.chat_id,
-                        Some(self.session_key.thread_id).filter(|value| *value != 0),
-                        html.clone(),
-                    ))
+                    .output_request("sendMessage", &serde_json::to_value(request)?, idx)
                     .await;
                 let message = match result {
                     Ok(message) => message,
                     Err(error) if self.defer_after_retry_after(&error, "telegram send chunk") => {
                         return Ok(false);
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        self.hold_delivery();
+                        return Err(error);
+                    }
                 };
                 let reference = TelegramMessageRef {
                     chat_id: self.session_key.chat_id,
                     message_id: message.message_id,
                 };
                 self.messages.push(reference);
+            }
+            if self.output_item.is_some() {
+                self.acknowledged_chunks.insert(idx);
             }
         }
 
@@ -1105,15 +1256,12 @@ impl LiveTurnSink {
         reference: TelegramMessageRef,
         raw_text: &str,
         html: &str,
+        chunk: usize,
     ) -> Result<bool> {
+        let request =
+            EditMessageText::html(reference.chat_id, reference.message_id, html.to_string());
         let result = self
-            .shared
-            .telegram
-            .edit_message_text(EditMessageText::html(
-                reference.chat_id,
-                reference.message_id,
-                html.to_string(),
-            ))
+            .output_request("editMessageText", &serde_json::to_value(request)?, chunk)
             .await;
         match result {
             Ok(_) => Ok(true),
@@ -1124,29 +1272,64 @@ impl LiveTurnSink {
                 if self.defer_after_retry_after(&error, "telegram edit") {
                     return Ok(false);
                 }
-                let fallback = html_escape::encode_safe(raw_text).to_string();
-                let fallback_result = self
-                    .shared
-                    .telegram
-                    .edit_message_text(EditMessageText::html(
-                        reference.chat_id,
-                        reference.message_id,
-                        fallback,
-                    ))
-                    .await;
-                match fallback_result {
-                    Ok(_) => Ok(true),
-                    Err(fallback_error) if is_message_not_modified(&fallback_error) => Ok(true),
-                    Err(fallback_error)
-                        if self
-                            .defer_after_retry_after(&fallback_error, "telegram edit fallback") =>
+                let _ = raw_text;
+                self.hold_delivery();
+                Err(error)
+            }
+        }
+    }
+
+    fn hold_delivery(&mut self) {
+        self.delivery_held = true;
+        if self.output_item.is_none() || !self.shared.config.telegram.delivery_v1 {
+            self.legacy_delivery_held = true;
+        }
+    }
+
+    async fn output_request(
+        &self,
+        method: &str,
+        public: &serde_json::Value,
+        chunk: usize,
+    ) -> Result<crate::telegram::Message> {
+        if let (Some(turn), Some(item)) = (self.turn_id, self.output_item.as_ref()) {
+            match self.shared.store.begin_output_operation(
+                turn,
+                self.session_key,
+                item,
+                chunk,
+                method,
+                public,
+            )? {
+                crate::delivery::Operation::Known(message) => Ok(*message),
+                crate::delivery::Operation::Held => {
+                    Err(anyhow!("output operation is uncertain; no resubmit"))
+                }
+                crate::delivery::Operation::Send(proof) => {
+                    let result = self
+                        .shared
+                        .telegram
+                        .deliver_output(&proof, public, self.shared.config.telegram.delivery_v1)
+                        .await;
+                    if result
+                        .as_ref()
+                        .err()
+                        .is_some_and(|error| telegram_retry_after(error).is_some())
                     {
-                        Ok(false)
+                        self.shared.store.reject_output_operation(&proof)?;
+                    } else {
+                        self.shared
+                            .store
+                            .finish_output_operation(&proof, result.as_ref().ok())?;
                     }
-                    Err(fallback_error) => Err(fallback_error)
-                        .with_context(|| format!("telegram edit fallback failed after: {error:#}")),
+                    result
                 }
             }
+        } else {
+            self.shared
+                .telegram
+                .unqualified_output(method, self.session_key.chat_id, public)
+                .await
         }
     }
 
@@ -1630,100 +1813,65 @@ pub(super) fn resolve_session_codex_binding_from_history(
 async fn send_generated_artifacts(
     shared: &Arc<AppShared>,
     session: &crate::models::SessionRecord,
+    turn_id: i64,
     out_dir: &Path,
 ) -> Result<()> {
-    if !out_dir.exists() {
-        return Ok(());
-    }
-
-    let mut entries = fs::read_dir(out_dir)?
-        .filter_map(|entry| entry.ok())
-        .filter_map(|entry| {
-            let path = entry.path();
-            let metadata = entry.metadata().ok()?;
-            if metadata.is_file() { Some(path) } else { None }
-        })
-        .collect::<Vec<_>>();
-    entries.sort();
-
-    for path in entries.into_iter().take(10) {
-        let extension = path
-            .extension()
-            .and_then(|value| value.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let action = match extension.as_str() {
-            "png" | "jpg" | "jpeg" | "webp" => ChatAction::UploadPhoto,
-            "mp3" | "wav" | "m4a" | "ogg" => ChatAction::UploadAudio,
-            "mp4" | "mov" | "webm" => ChatAction::UploadVideo,
-            _ => ChatAction::UploadDocument,
+    let mut entries = fs::read_dir(out_dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let filename = entry.file_name().to_string_lossy().to_string();
+        let manifest = shared.store.artifact_manifest(turn_id, &filename)?;
+        let field = manifest.field.as_str();
+        let method = match field {
+            "photo" => "sendPhoto",
+            "audio" => "sendAudio",
+            "video" => "sendVideo",
+            _ => "sendDocument",
         };
-        let _ = shared
-            .telegram
-            .send_chat_action(
-                session.key.chat_id,
-                Some(session.key.thread_id).filter(|value| *value != 0),
-                action,
-            )
-            .await;
-        let file_name = path
-            .file_name()
-            .and_then(|value| value.to_str())
-            .unwrap_or("artifact.bin")
-            .to_string();
-        let mime_type = mime_type_for_path(&path);
-        match action {
-            ChatAction::UploadPhoto => {
-                shared
-                    .telegram
-                    .send_photo(
-                        session.key.chat_id,
-                        Some(session.key.thread_id).filter(|value| *value != 0),
-                        &path,
-                        &file_name,
-                        mime_type.as_deref(),
-                    )
-                    .await?;
+        let public = manifest.payload(session.key.chat_id, session.key.thread_id);
+        let item = shared.store.artifact_item(turn_id, &filename)?;
+        match shared.store.begin_output_operation(
+            turn_id,
+            session.key,
+            &item,
+            0,
+            method,
+            &public,
+        )? {
+            crate::delivery::Operation::Known(_) => {}
+            crate::delivery::Operation::Held => {
+                bail!("artifact delivery is uncertain; no resubmit")
             }
-            ChatAction::UploadAudio => {
-                shared
+            crate::delivery::Operation::Send(proof) => {
+                let action = match field {
+                    "photo" => ChatAction::UploadPhoto,
+                    "audio" => ChatAction::UploadAudio,
+                    "video" => ChatAction::UploadVideo,
+                    _ => ChatAction::UploadDocument,
+                };
+                let _ = shared
                     .telegram
-                    .send_audio(
+                    .send_chat_action(
                         session.key.chat_id,
-                        Some(session.key.thread_id).filter(|value| *value != 0),
-                        &path,
-                        &file_name,
-                        mime_type.as_deref(),
+                        Some(session.key.thread_id).filter(|id| *id > 0),
+                        action,
                     )
-                    .await?;
-            }
-            ChatAction::UploadVideo => {
-                shared
+                    .await;
+                let result = shared
                     .telegram
-                    .send_video(
-                        session.key.chat_id,
-                        Some(session.key.thread_id).filter(|value| *value != 0),
-                        &path,
-                        &file_name,
-                        mime_type.as_deref(),
-                    )
-                    .await?;
-            }
-            _ => {
+                    .deliver_artifact(&proof, &path, shared.config.telegram.delivery_v1)
+                    .await;
                 shared
-                    .telegram
-                    .send_document(
-                        session.key.chat_id,
-                        Some(session.key.thread_id).filter(|value| *value != 0),
-                        &path,
-                        &file_name,
-                        mime_type.as_deref(),
-                    )
-                    .await?;
+                    .store
+                    .finish_output_operation(&proof, result.as_ref().ok())?;
+                result?;
             }
         }
     }
-
     Ok(())
 }
 
@@ -1776,33 +1924,6 @@ pub(super) fn sanitize_file_name(file_name: &str, fallback_extension: &str) -> S
         cleaned.push_str(fallback_extension);
     }
     cleaned
-}
-
-fn mime_type_for_path(path: &Path) -> Option<String> {
-    match path
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "png" => Some("image/png".to_string()),
-        "jpg" | "jpeg" => Some("image/jpeg".to_string()),
-        "webp" => Some("image/webp".to_string()),
-        "gif" => Some("image/gif".to_string()),
-        "mp3" => Some("audio/mpeg".to_string()),
-        "wav" => Some("audio/wav".to_string()),
-        "m4a" => Some("audio/mp4".to_string()),
-        "ogg" => Some("audio/ogg".to_string()),
-        "mp4" => Some("video/mp4".to_string()),
-        "mov" => Some("video/quicktime".to_string()),
-        "webm" => Some("video/webm".to_string()),
-        "pdf" => Some("application/pdf".to_string()),
-        "txt" => Some("text/plain".to_string()),
-        "md" => Some("text/markdown".to_string()),
-        "json" => Some("application/json".to_string()),
-        _ => None,
-    }
 }
 
 #[cfg(test)]
