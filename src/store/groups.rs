@@ -215,6 +215,17 @@ impl Store {
         anyhow::ensure!(!closed, "destination closed");
         tx.execute("DELETE FROM group_bindings WHERE session_id=?1", [session])?;
         tx.execute("UPDATE sessions SET chat_id=?2,thread_id=?3,manual_generation=manual_generation+1,question_epoch=question_epoch+1,updated_at=?4 WHERE id=?1",params![session,target.chat_id,target.thread_id,now_string()])?;
+        // Presentation provenance follows the same session in this transaction.
+        // Empty destination slots may still have stale scope-keyed metadata.
+        for prefix in ["session_title_owner", "session_title_created"] {
+            let from = format!("{prefix}:{}:{}", source.chat_id, source.thread_id);
+            let to = format!("{prefix}:{}:{}", target.chat_id, target.thread_id);
+            tx.execute("DELETE FROM bot_state WHERE key=?1", [&to])?;
+            tx.execute(
+                "UPDATE bot_state SET key=?2 WHERE key=?1",
+                params![from, to],
+            )?;
+        }
         tx.execute(
             "UPDATE question_sets_v2 SET revoked=1 WHERE session_id=?1",
             [session],
@@ -354,6 +365,81 @@ mod tests {
         );
         assert!(store.ensure_session(source, 100, &defaults()).is_err());
     }
+    #[test]
+    fn transfer_moves_title_provenance_atomically_without_stale_target_or_retry_overwrite() {
+        for explicit in [Some("Материалы пользователя"), None] {
+            let tmp = tempfile::NamedTempFile::new().unwrap();
+            let store = Store::open(tmp.path(), &[100], &defaults()).unwrap();
+            let source = SessionKey::new(100, Some(4));
+            let target = SessionKey::new(-100, None);
+            let old = store.ensure_session(source, 100, &defaults()).unwrap();
+            store
+                .attach_session_codex_thread(source, "native-exact")
+                .unwrap();
+            store.reset_auto_session_title(source).unwrap();
+            if let Some(title) = explicit {
+                store.set_explicit_session_title(source, title).unwrap();
+            }
+            store.group_bind(target, 100, &defaults()).unwrap();
+            store
+                .set_explicit_session_title(target, "Stale destination")
+                .unwrap();
+            let birth = "2026-12-18T00:00:00Z";
+            store
+                .save_bot_state("session_title_created:100:4", birth)
+                .unwrap();
+            store
+                .save_bot_state("session_title_created:-100:0", "2026-01-01T00:00:00Z")
+                .unwrap();
+            let epoch = store.group_session(source, 100).unwrap()["bindingEpoch"]
+                .as_i64()
+                .unwrap();
+            let control = transfer(source, target, old.id, epoch);
+            store.conn.lock().unwrap().execute_batch("CREATE TRIGGER reject_transfer BEFORE INSERT ON group_transfers BEGIN SELECT RAISE(ABORT,'fixture commit rejected'); END;").unwrap();
+            assert!(store.group_transfer(&control, 0).is_err());
+            assert_eq!(store.session_title_created_at(source).unwrap(), birth);
+            assert_eq!(
+                store.explicit_session_title(target).unwrap().as_deref(),
+                Some("Stale destination")
+            );
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute_batch("DROP TRIGGER reject_transfer")
+                .unwrap();
+            let receipt = store.group_transfer(&control, 0).unwrap();
+            assert_eq!(
+                store.explicit_session_title(target).unwrap().as_deref(),
+                explicit
+            );
+            assert!(store.explicit_session_title(source).unwrap().is_none());
+            assert!(
+                store
+                    .bot_state_value("session_title_created:100:4")
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(store.session_title_created_at(target).unwrap(), birth);
+            store.release_instance_lock().unwrap();
+            drop(store);
+            let store = Store::open(tmp.path(), &[100], &defaults()).unwrap();
+            assert_eq!(
+                store.explicit_session_title(target).unwrap().as_deref(),
+                explicit
+            );
+            assert_eq!(store.session_title_created_at(target).unwrap(), birth);
+            store
+                .set_explicit_session_title(target, "Later human name")
+                .unwrap();
+            assert_eq!(store.group_transfer(&control, 0).unwrap(), receipt);
+            assert_eq!(
+                store.explicit_session_title(target).unwrap().as_deref(),
+                Some("Later human name")
+            );
+        }
+    }
+
     #[test]
     fn group_new_is_idle_only_increments_authority_epoch_and_retains_remote_history() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
