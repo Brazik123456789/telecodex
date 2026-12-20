@@ -11,33 +11,37 @@ impl App {
             .brazikai_dialog_control
             .as_ref()
             .context("missing dialog control")?;
-        anyhow::ensure!(
-            self.shared.config.telegram.trusted_broker
-                && self.shared.config.telegram.dialog_control_v1,
-            "dialog control disabled"
-        );
-        c.validate(Utc::now().timestamp_millis())?;
-        anyhow::ensure!(
-            update.message.is_none()
-                && update.callback_query.is_none()
-                && update.brazikai_batch.is_none()
-                && update.brazikai_group_input.is_none()
-                && update.brazikai_group_control.is_none()
-                && update.brazikai_question_reply.is_none()
-                && update.brazikai_conversation_control.is_none()
-                && update.brazikai_ui_publication.is_none(),
-            "mixed dialog control"
-        );
-        anyhow::ensure!(
-            self.shared.config.startup_admin_ids.contains(&c.owner_id)
-                && self
-                    .shared
-                    .store
-                    .get_user(c.owner_id)?
-                    .is_some_and(|u| u.allowed && u.role == UserRole::Admin),
-            "dialog owner unavailable"
-        );
-        let result = self.dialog_operation(c, update.update_id).await;
+        // Every parsed typed denial is a known control outcome, never execution UNKNOWN.
+        let result = async {
+            anyhow::ensure!(
+                self.shared.config.telegram.trusted_broker
+                    && self.shared.config.telegram.dialog_control_v1,
+                "dialog control disabled"
+            );
+            c.validate(Utc::now().timestamp_millis())?;
+            anyhow::ensure!(
+                update.message.is_none()
+                    && update.callback_query.is_none()
+                    && update.brazikai_batch.is_none()
+                    && update.brazikai_group_input.is_none()
+                    && update.brazikai_group_control.is_none()
+                    && update.brazikai_question_reply.is_none()
+                    && update.brazikai_conversation_control.is_none()
+                    && update.brazikai_ui_publication.is_none(),
+                "mixed dialog control"
+            );
+            anyhow::ensure!(
+                self.shared.config.startup_admin_ids.contains(&c.owner_id)
+                    && self
+                        .shared
+                        .store
+                        .get_user(c.owner_id)?
+                        .is_some_and(|u| u.allowed && u.role == UserRole::Admin),
+                "dialog owner unavailable"
+            );
+            self.dialog_operation(c, update.update_id).await
+        }
+        .await;
         let mut response = json!({"version":1,"requestNonce":c.request_nonce,"ownerId":c.owner_id,"actorId":c.actor_id,"scope":c.scope,"kind":c.kind});
         match result {
             Ok(value) => response["result"] = value,

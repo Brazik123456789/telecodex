@@ -389,12 +389,24 @@ mod tests {
         stale.source.source_receipt = Uuid::now_v7().to_string();
         assert!(store.dialog_control(&stale, 3, true).is_err());
         assert!(store.get_session(key).unwrap().unwrap().model.is_none());
+        let effort_default = control(&store, key, 100, Kind::SetEffort, Value::Null);
+        store.dialog_control(&effort_default, 3, true).unwrap();
+        assert!(
+            store
+                .get_session(key)
+                .unwrap()
+                .unwrap()
+                .reasoning_effort
+                .is_none()
+        );
+        assert_eq!(session.reasoning_effort.as_deref(), Some("medium"));
         assert_eq!(session.model.as_deref(), Some("synthetic-model"));
         let mut successor = store.get_session(key).unwrap().unwrap();
         let successor_turn = store
             .start_turn_with_settings(&mut successor, &request(key), None)
             .unwrap();
         assert!(successor.model.is_none());
+        assert!(successor.reasoning_effort.is_none());
         let mut late = store.get_session(key).unwrap().unwrap();
         let late_turn = store
             .start_turn_with_settings(&mut late, &request(key), Some(turn))
@@ -409,6 +421,16 @@ mod tests {
             )
             .unwrap();
         assert_eq!(raw.as_deref(), Some("legacy-model"));
+        assert_eq!(
+            conn.query_row(
+                "SELECT reasoning_effort FROM sessions WHERE id=?1",
+                [session.id],
+                |r| r.get::<_, Option<String>>(0)
+            )
+            .unwrap()
+            .as_deref(),
+            Some("medium")
+        );
         assert!(
             conn.execute(
                 "UPDATE turn_settings SET digest='changed' WHERE turn_id=?1",
@@ -447,7 +469,7 @@ mod tests {
         let store = Store::open(tmp.path(), &[100], &defaults()).unwrap();
         assert!(store.configure_dialog_settings(false).is_err());
         store.configure_dialog_settings(true).unwrap();
-        assert_eq!(store.dialog_settings(key).unwrap()["revision"], 2);
+        assert_eq!(store.dialog_settings(key).unwrap()["revision"], 3);
         let reread: String = store
             .conn
             .lock()

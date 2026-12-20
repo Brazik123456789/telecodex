@@ -59,6 +59,10 @@ Listen controls остаются в BAI #139/#142, вне native wire.
 Ответ POST `brazikaiDialogResult`:
 `{version:1,requestNonce,ownerId,actorId,scope,kind,result}` либо
 `error:{code:"DIALOG_UNAVAILABLE"}` без provider stderr/account данных.
+Любой распознанный typed control с disabled flag, stale/expired/source/tuple/CAS,
+недопустимым actor/owner/value или смешанным envelope получает известный отказ:
+ingress `handled`, без нового `undetermined`, turn failure или model dispatch.
+Malformed JSON/unknown enum не декодируется как control и не становится задачей.
 `result` содержит settings snapshot ниже. `readModels` добавляет
 `models:[{id,displayName,isDefault}]`; `readLimits` —
 `limits:{primary,secondary}` (nullable windows: usedPercent/windowMinutes/resetsAt).

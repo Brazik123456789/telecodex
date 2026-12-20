@@ -186,6 +186,23 @@ mod tests {
                 serde_json::from_value::<Request>(bad).map_or(true, |r| r.validate(1500).is_err())
             );
         }
+        for kind in ["setModel", "setEffort"] {
+            let mut value = good.clone();
+            value["kind"] = json!(kind);
+            assert!(
+                serde_json::from_value::<Request>(value.clone())
+                    .unwrap()
+                    .validate(1500)
+                    .is_ok()
+            );
+            value["params"].as_object_mut().unwrap().remove("value");
+            assert!(
+                serde_json::from_value::<Request>(value)
+                    .unwrap()
+                    .validate(1500)
+                    .is_err()
+            );
+        }
         let mut missing = good.clone();
         missing.as_object_mut().unwrap().remove("threadId");
         assert!(serde_json::from_value::<Request>(missing).is_err());

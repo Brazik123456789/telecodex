@@ -254,6 +254,18 @@ import_desktop_history=false
                 foreign = dict(stale_request); foreign['requestNonce']=str(uuid.uuid4()); foreign['bindingEpoch'] += 1
                 denied,_ = dialog('setModel',envelope=foreign); assert 'error' in denied
                 assert not query('SELECT * FROM users WHERE tg_user_id=200')
+                for invalid in ['missing-value','expired-source','mixed-envelope','owner-denied']:
+                    bad=json.loads(json.dumps(stale_request)); bad['requestNonce']=str(uuid.uuid4()); bad['source']['sourceReceipt']=str(uuid.uuid4()); bad['params']={'expectedRevision':4,'value':'high'}; bad['kind']='setEffort'
+                    if invalid=='missing-value':bad['params'].pop('value')
+                    if invalid=='expired-source':bad['source']['expiresAt']=bad['source']['receivedAt']
+                    if invalid=='owner-denied':bad['ownerId']=999
+                    envelope={'brazikai_dialog_control':bad}
+                    if invalid=='mixed-envelope':envelope['message']=message('must not dispatch')
+                    rid=submit(envelope)
+                    wait(lambda:status(rid,'handled'))
+                    assert controls[bad['requestNonce']]['error']['code']=='DIALOG_UNAVAILABLE'
+                assert not query("SELECT update_id FROM incoming_updates WHERE status='undetermined'")
+                assert query('SELECT count(*) FROM dialog_settings WHERE revision=4') == [(1,)]
             rejected, _ = group_input('group-preack', epoch)
             rejected_id = submit(rejected)
             wait(lambda: status(rejected_id, 'handled'))
@@ -317,10 +329,11 @@ import_desktop_history=false
                 denied=submit({'brazikai_dialog_control':{'version':1,'requestNonce':str(uuid.uuid4()),'ownerId':100,'actorId':200,'scope':'-100:7',
                     'sessionId':current['sessionId'],'bindingEpoch':current['bindingEpoch'],'groupEpoch':current['groupEpoch'],'threadId':current['threadId'],'cwd':current['cwd'],
                     'source':{'realUpdateId':counter+1000,'sourceReceipt':str(uuid.uuid4()),'membershipRevision':1,'receivedAt':now,'expiresAt':now+60000},'kind':'setEffort','params':{'expectedRevision':0,'value':'high'}}})
-                wait(lambda:status(denied,'undetermined'))
+                wait(lambda:status(denied,'handled'))
                 assert query('SELECT count(*) FROM dialog_settings') == [(0,)]
                 assert query('SELECT count(*) FROM dialog_control_receipts') == [(0,)]
                 assert len([r for r in rpc() if r.get('method')=='turn/start']) == 4
+            assert not query("SELECT update_id FROM incoming_updates WHERE status='undetermined'")
             print(json.dumps({'scenario': 'dialog_controls_native_io' if dialog_controls else 'shared_dialog_native_io', 'same_thread_private_group_private': True,
                               'pre_ack_and_terminal_opposite_busy': True, 'same_address_steer': True,
                               'addressed_outputs': True, 'linked_controls_rejected': True, 'dialog_controls':dialog_controls, 'provider_turns': len(starts)}), flush=True)
