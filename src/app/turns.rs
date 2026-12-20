@@ -39,10 +39,24 @@ pub(super) async fn process_turn(
     }
     let mut session = resolve_session_codex_binding_from_history(&shared, session)?;
     let withdrawal = shared.store.owner_stop_note(session.id)?;
-    if !shared.config.telegram.dialog_control_v1 {
+    if !shared.config.telegram.dialog_control_v1 && queued.review_settings_guard.is_none() {
         shared.store.set_session_busy(session.key, true)?;
     }
-    let turn_id = if shared.config.telegram.dialog_control_v1 {
+    let turn_id = if let Some(guard) = &queued.review_settings_guard {
+        anyhow::ensure!(
+            shared.config.telegram.dialog_control_v1 && shared.config.telegram.trusted_broker,
+            "sealed review capability disabled"
+        );
+        shared.store.start_guarded_turn_with_settings(
+            &mut session,
+            &queued.request,
+            None,
+            Some((
+                guard,
+                queued.update_id.context("sealed review ingress missing")?,
+            )),
+        )?
+    } else if shared.config.telegram.dialog_control_v1 {
         let parent = queued
             .question_origin
             .as_ref()
@@ -63,7 +77,9 @@ pub(super) async fn process_turn(
             .record_turn_started(session.id, &queued.request)?
     };
     if let Some(update_id) = queued.update_id {
-        shared.store.link_update_turn(update_id, turn_id)?;
+        if queued.review_settings_guard.is_none() {
+            shared.store.link_update_turn(update_id, turn_id)?;
+        }
         shared.store.link_group_turn_authority(update_id, turn_id)?;
         if queued.question_origin.is_some() {
             shared.store.link_saved_question_answers(update_id)?;

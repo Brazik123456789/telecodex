@@ -156,3 +156,88 @@ SAME session/thread/history: settings identity/revision/model/effort сохра�
 прежних адресов отклоняются, следующий group turn использует прежние settings,
 а exact transfer retry сохраняет последующую смену effort. SQLite дополнительно
 проверяет rollback всей операции, title provenance, restart и reset при explicit new/rebind.
+
+## Sealed review guard — native #60 / BrazikAI #142
+
+Кандидат расширения capability `review_settings_guard_protocols:[1]`,
+`review_settings_guard_default:0`, без отдельного flag: нужны существующие
+`trusted_broker` и `dialog_control_v1`. BAI с dialog controls требует новый
+capability, чтобы старый binary с одним `dialog_control_protocols:[1]` не принял
+settingsV2 release без защиты. Ordinary material и historical V1 не получают
+intake pin и сохраняют прежнее поведение.
+
+Только explicit prepared settingsV2 owner review может добавить к
+`brazikai_batch` optional `review_settings_guard`:
+
+```json
+{
+  "version": 1,
+  "materialReceipt": "00000000-0000-7000-8000-000000000060",
+  "ownerId": 100,
+  "scope": "100:0",
+  "sessionId": 2,
+  "threadId": "exact-native-thread-id",
+  "bindingEpoch": 1,
+  "settingsId": "64 lowercase hexadecimal characters",
+  "expectedEffectiveDigest": "64 lowercase hexadecimal characters"
+}
+```
+
+Guard строгий: отсутствующий field совместим с V1, явный null, неизвестные поля
+или неправильные типы отвергаются. Batch `human-review:<positive original
+confirmation update>` содержит один чистый canonical material marker с тем же
+`materialReceipt`; anchor/messages/owner/scope обязаны совпадать. Marker не
+меняется. Native доверяет только authenticated broker assertion: BAI проверяет
+подписанный V2 seal, настоящий owner confirmation и manifest/source; guardDigest
+не является подписью. Header связывает исходный receipt с точными
+owner/session/scope/thread/bindingEpoch/settingsId. Revision включена в
+`expectedEffectiveDigest` из native effective `settings.digest` подписанного V2
+seal; это не digest всего binding snapshot.
+
+Проверка binding и equality выполняется до первого shared admission, затем в
+одной transaction со стартом local turn до busy/INSERT turns/turn_settings.
+Guarded review никогда не становится steer. Matching start фиксирует immutable
+snapshot и ingress `started`/turn ID в одной transaction; повтор не создаёт второй
+turn. Более поздняя смена overlay не меняет accepted snapshot. Для guard нет
+fallback на legacy `record_turn_started`.
+
+Только SAME tuple/settingsId и другой effective digest дают typed
+`RejectedBeforeStart`, без local turn/provider dispatch. В одной transaction
+сохраняется immutable audit
+`review_settings_rejections(update_id PK,material_receipt UNIQUE,guard_digest,
+observed_digest,owner_id,session_id,scope,reason,receipt_json)`, ingress становится
+`handled`, `turn_id` остаётся NULL. `receipt_json` имеет ровно поля:
+`{version:1,kind:"RejectedBeforeStart",updateId,materialReceipt,guardDigest,
+expectedEffectiveDigest,observedEffectiveDigest,ownerId,sessionId,scope,threadId,
+bindingEpoch,settingsId,reason:"SETTINGS_CHANGED",localTurnId:null}`.
+`guardDigest` — SHA256 canonical sorted JSON полного header, как BAI fingerprint.
+Это точный no-start факт, не provider acceptance/terminal proof.
+
+Для queued drift удаляется только claim этого update с exact session,
+`state='active'`, current `instance_id` и ingress processing/queued с NULL turn.
+Rejection audit сохраняется; lane может стать idle только без других незавершённых
+claims/questions/owner-stop. Чужой/unknown claim не изменяется и не даёт нового
+no-start proof для своего update. Существующий UNKNOWN другого input продолжает
+блокировать lane. Worker распознаёт typed outcome и пропускает generic failed-turn
+finalizers, которые иначе превратили бы известный отказ обратно в UNKNOWN.
+Прошлые failed/held/undetermined records не меняются.
+
+BAI сверяет exact header hash/receipt/ingress/payload/NULL turn, отсутствие claim
+и отсутствие dispatch/ACK, прежде чем архивировать свой V2 seal и разрешить
+свежее owner review того же case. Одного `uncertain=false` недостаточно. Native
+расширение не снимает caseKey/budget/safety/provider guards и не делает recovery
+старых UNKNOWN. Paired BAI qualification, integration и live acceptance отдельно.
+
+Focused qualification:
+
+```sh
+cargo test --locked --no-default-features review_settings
+python3 tests/shared_dialog_io.py /immutable/path/to/telecodex --review-settings-guard
+```
+
+SQLite проверяет early/queued rejection, atomic rollback, exact source/binding,
+immutable receipt, matching exactly-once/frozen snapshot и foreign UNKNOWN.
+HTTP/SQLite journey проверяет реальные ingress/worker/finalizers с synthetic App
+Server: два no-turn refusals, отсутствие guarded steer/нового UNKNOWN, fresh
+matching review и следующую ordinary задачу в другом shared address. Это fixtures,
+а не реальное owner acknowledgement или живой model continuation.
