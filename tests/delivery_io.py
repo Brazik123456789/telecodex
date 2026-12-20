@@ -8,6 +8,7 @@ import collections
 import email.parser
 import email.policy
 import hashlib
+import html
 import http.server
 import json
 import pathlib
@@ -318,7 +319,7 @@ import_desktop_history=false
                     assert pathlib.Path(archive, 'answer.txt').read_bytes() == b'durable produced file'
                     assert json.loads(manifest)[0]['size'] == len(b'durable produced file')
             if rpc_hold:
-                ui = [body.get('text','') for method,body in calls if method == 'sendMessage']
+                ui = [html.unescape(body.get('text','')) for method,body in calls if method == 'sendMessage']
                 assert hold_message in ui, ui
                 assert all('12345' not in text and 'private_contract' not in text for text in ui), ui
                 with sqlite3.connect(root / 'state.sqlite') as db:
