@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Real native HTTP/SQLite journeys with a synthetic App Server; no live services."""
 import html
+import hashlib
+import copy
 import http.server
 import json
 import os
@@ -24,7 +26,7 @@ def wait(predicate, detail=lambda: '', seconds=12):
     raise AssertionError('shared-dialog fixture timeout: ' + str(detail()))
 
 
-def main(binary, dialog_controls=False, exclusive_transfer=False):
+def main(binary, dialog_controls=False, exclusive_transfer=False, review_settings_guard=False):
     with tempfile.TemporaryDirectory(prefix='native-shared-dialog-') as name:
         root = pathlib.Path(name)
         dbpath = root / 'state.sqlite'
@@ -267,6 +269,83 @@ import_desktop_history=false
                 assert owner['result']['settingsId'] == member['result']['settingsId'] == initial_settings_id
                 assert member['result']['revision'] == 2 and owner['result']['digest'] == member['result']['digest']
                 assert query('SELECT model,reasoning_effort FROM sessions ORDER BY id') == [(None,None),(None,None)]
+            if review_settings_guard:
+                def review(settings):
+                    receipt = str(uuid.uuid4())
+                    guard = {key: owner['result'][key] for key in ['version','ownerId','scope','sessionId','threadId','bindingEpoch','settingsId']}
+                    guard.update(materialReceipt=receipt, expectedEffectiveDigest=settings['digest'])
+                    anchor = message('Материалы пользователя\n[BRAZIKAI_MATERIAL_V1:' + receipt + ']')
+                    return {'message':anchor,'brazikai_batch':{'version':1,'batch_id':'human-review:'+str(counter+1000),'messages':[anchor],'review_settings_guard':guard}}
+
+                def no_start(rid, envelope):
+                    wait(lambda:status(rid,'handled'),lambda:query('SELECT update_id,status FROM incoming_updates'))
+                    row = query('SELECT receipt_json FROM review_settings_rejections WHERE update_id=?',(rid,))
+                    proof = json.loads(row[0][0])
+                    guard = envelope['brazikai_batch']['review_settings_guard']
+                    guard_digest = hashlib.sha256(json.dumps(guard,ensure_ascii=False,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+                    assert proof == {'version':1,'kind':'RejectedBeforeStart','updateId':rid,'materialReceipt':guard['materialReceipt'],
+                        'guardDigest':guard_digest,'expectedEffectiveDigest':guard['expectedEffectiveDigest'],
+                        'observedEffectiveDigest':proof['observedEffectiveDigest'],'ownerId':100,'sessionId':guard['sessionId'],
+                        'scope':'100:0','threadId':guard['threadId'],'bindingEpoch':guard['bindingEpoch'],'settingsId':guard['settingsId'],
+                        'reason':'SETTINGS_CHANGED','localTurnId':None}
+                    assert proof['expectedEffectiveDigest'] != proof['observedEffectiveDigest']
+                    assert query('SELECT turn_id FROM incoming_updates WHERE update_id=?',(rid,)) == [(None,)]
+                    assert not query('SELECT update_id FROM shared_dialog_claims WHERE update_id=?',(rid,))
+                    assert not query("SELECT update_id FROM incoming_updates WHERE status='undetermined'")
+                    return proof
+
+                starts_before = len([r for r in rpc() if r.get('method')=='turn/start'])
+                stale = review(owner['result'])
+                changed,_=dialog('setEffort',params={'expectedRevision':2,'value':'medium'})
+                early = submit(stale)
+                no_start(early,stale)
+                assert len([r for r in rpc() if r.get('method')=='turn/start']) == starts_before
+                assert query('SELECT count(*) FROM turns') == query('SELECT count(*) FROM turn_settings') == [(1,)]
+                # Malformed/wrong source or tuple is held, never converted into a drift proof.
+                fresh = review(changed['result'])
+                for field,value in [('scope','100:7'),('ownerId',101),('bindingEpoch',999),('sessionId',999),('settingsId','b'*64),('materialReceipt',str(uuid.uuid4()))]:
+                    bad=copy.deepcopy(fresh);bad['brazikai_batch']['review_settings_guard'][field]=value
+                    bad_id=submit(bad);wait(lambda:status(bad_id,'handled'))
+                    assert not query('SELECT update_id FROM review_settings_rejections WHERE update_id=?',(bad_id,))
+                # Queue a guarded review behind a live turn. Guarded material must not steer.
+                active=submit({'message':message('private-active')})
+                wait(lambda:(root/'seen-private-active').exists())
+                queued=review(changed['result']); late=submit(queued)
+                wait(lambda:status(late,'queued'))
+                assert query("SELECT count(*) FROM shared_dialog_claims WHERE update_id=? AND state='active'",(late,)) == [(1,)]
+                assert not [r for r in rpc() if r.get('method')=='turn/steer']
+                changed,_=dialog('setEffort',params={'expectedRevision':3,'value':'high'})
+                (root/'ack-private-active').touch();(root/'finish-private-active').touch()
+                wait(lambda:status(active,'settled'))
+                no_start(late,queued)
+                assert len([r for r in rpc() if r.get('method')=='turn/start']) == starts_before+1
+                assert query('SELECT count(*) FROM turns') == query('SELECT count(*) FROM turn_settings') == [(2,)]
+                wait(lambda:query('SELECT lane_state FROM shared_dialog_links') == [('idle',)])
+                # Matching fresh review starts exactly once and stays frozen after mutation.
+                matching=review(changed['result']); accepted=submit(matching)
+                wait(lambda:(root/'seen-group-active').exists())
+                before=query('SELECT snapshot_json FROM turn_settings ORDER BY turn_id DESC LIMIT 1')[0][0]
+                assert json.loads(before)['digest']==changed['result']['digest']
+                changed,_=dialog('setEffort',params={'expectedRevision':4,'value':'low'})
+                assert query('SELECT snapshot_json FROM turn_settings ORDER BY turn_id DESC LIMIT 1') == [(before,)]
+                (root/'ack-group-active').touch();(root/'finish-group-active').touch()
+                wait(lambda:status(accepted,'settled'))
+                with lock: updates.append(copy.deepcopy(matching))
+                threading.Event().wait(.15)
+                assert len([r for r in rpc() if r.get('method')=='turn/start']) == starts_before+2
+                # The next ordinary input crosses to the other address on the same thread.
+                group,_=group_input('ordinary-next',epoch); ordinary=submit(group)
+                wait(lambda:status(ordinary,'settled'))
+                latest=json.loads(query('SELECT snapshot_json FROM turn_settings ORDER BY turn_id DESC LIMIT 1')[0][0])
+                assert latest['revision']==5 and latest['effort']=='low'
+                wait(lambda:query('SELECT lane_state FROM shared_dialog_links') == [('idle',)])
+                assert not query("SELECT update_id FROM incoming_updates WHERE status='undetermined'")
+                assert not query("SELECT update_id FROM shared_dialog_claims WHERE state!='settled'")
+                assert len([r for r in rpc() if r.get('method')=='turn/start']) == starts_before+3
+                print(json.dumps({'scenario':'review_settings_guard_native_io','early_and_queued_drift_no_turn':True,
+                    'typed_receipts':2,'new_unknown':0,'guarded_steer':0,'fresh_review_once_frozen':True,
+                    'next_ordinary_group_turn':True,'shared_lane_idle':True,'provider_turns':starts_before+3}),flush=True)
+                return
             # Delay provider ACK. Opposite-address work must never reach steer or queue.
             active = submit({'message': message('private-active')})
             wait(lambda: (root / 'seen-private-active').exists())
@@ -388,4 +467,4 @@ import_desktop_history=false
 
 
 if __name__ == '__main__':
-    main(str(pathlib.Path(sys.argv[1]).resolve()), '--dialog-controls' in sys.argv[2:] or '--exclusive-transfer' in sys.argv[2:], '--exclusive-transfer' in sys.argv[2:])
+    main(str(pathlib.Path(sys.argv[1]).resolve()), any(flag in sys.argv[2:] for flag in ['--dialog-controls','--exclusive-transfer','--review-settings-guard']), '--exclusive-transfer' in sys.argv[2:], '--review-settings-guard' in sys.argv[2:])

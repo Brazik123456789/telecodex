@@ -122,6 +122,7 @@ struct QueuedTurn {
     chat_kind: String,
     update_id: Option<i64>,
     question_origin: Option<String>,
+    review_settings_guard: Option<crate::telegram::ReviewSettingsGuard>,
 }
 
 tokio::task_local! {
@@ -440,6 +441,15 @@ impl App {
     }
 
     async fn process_update(&self, update: crate::telegram::Update) -> Result<()> {
+        // Check before every typed route: a mixed group input must not strip the
+        // review guard and enter an ordinary material/steer path.
+        if let Err(error) = update.validate_review_settings_guard(
+            self.shared.config.telegram.trusted_broker,
+            self.shared.config.telegram.dialog_control_v1,
+        ) {
+            tracing::warn!("sealed review input held: {error:#}");
+            return Ok(());
+        }
         if update.brazikai_dialog_control.is_some() {
             return self.process_dialog_control(&update).await;
         }
@@ -501,6 +511,31 @@ impl App {
             return self.process_conversation_control(&update).await;
         }
         update.validate_broker_batch(self.shared.config.telegram.trusted_broker)?;
+        let review_settings_guard = update
+            .brazikai_batch
+            .as_ref()
+            .and_then(|b| b.review_settings_guard.clone());
+        if let Some(guard) = &review_settings_guard {
+            if !self
+                .shared
+                .config
+                .startup_admin_ids
+                .contains(&guard.owner_id)
+            {
+                return Ok(());
+            }
+            let update_id = HUMAN_UPDATE_ID
+                .try_with(|id| *id)
+                .context("sealed review requires durable ingress")?;
+            match self.shared.store.review_settings_rejected(guard, update_id) {
+                Ok(false) => (),
+                Ok(true) => return Ok(()),
+                Err(error) => {
+                    tracing::warn!("sealed review binding held: {error:#}");
+                    return Ok(());
+                }
+            }
+        }
         if update.brazikai_question_reply.is_some()
             && (!self.shared.config.telegram.trusted_broker
                 || !self.shared.config.telegram.questions_v2
@@ -619,7 +654,10 @@ impl App {
         };
         self.announce_session_if_switched(from.id, &message.chat, session.key, &session)
             .await?;
-        if let Some(prompt) = &prepared_steer {
+        if let Some(prompt) = prepared_steer
+            .as_ref()
+            .filter(|_| review_settings_guard.is_none())
+        {
             if self
                 .try_steer_active_turn(session.key, from.id, prompt)
                 .await?
@@ -672,7 +710,8 @@ impl App {
             review_mode: None,
             override_search_mode: auto_search_mode_for_prompt(text),
         };
-        self.enqueue_turn(request, &message.chat.kind).await?;
+        self.enqueue_turn_inner(request, &message.chat.kind, None, review_settings_guard)
+            .await?;
         Ok(())
     }
 
@@ -2070,7 +2109,8 @@ impl App {
     }
 
     async fn enqueue_turn(&self, request: TurnRequest, chat_kind: &str) -> Result<()> {
-        self.enqueue_turn_inner(request, chat_kind, None).await
+        self.enqueue_turn_inner(request, chat_kind, None, None)
+            .await
     }
 
     async fn enqueue_question_turn(
@@ -2079,7 +2119,7 @@ impl App {
         chat_kind: &str,
         origin: String,
     ) -> Result<()> {
-        self.enqueue_turn_inner(request, chat_kind, Some(origin))
+        self.enqueue_turn_inner(request, chat_kind, Some(origin), None)
             .await
     }
 
@@ -2088,6 +2128,7 @@ impl App {
         request: TurnRequest,
         chat_kind: &str,
         question_origin: Option<String>,
+        review_settings_guard: Option<crate::telegram::ReviewSettingsGuard>,
     ) -> Result<()> {
         if !self
             .admit_shared_task(request.session_key, request.from_user_id)
@@ -2108,6 +2149,7 @@ impl App {
                 chat_kind: chat_kind.to_string(),
                 update_id,
                 question_origin,
+                review_settings_guard,
             })
             .map_err(|_| anyhow!("session worker dropped"));
         if queued.is_err() {
@@ -2234,6 +2276,13 @@ impl App {
                 let update_id = turn.update_id;
                 let result =
                     process_turn(shared.clone(), cancel.clone(), steer.clone(), turn).await;
+                if result.as_ref().is_err_and(|error| {
+                    error.is::<crate::store::review_settings::RejectedBeforeStart>()
+                }) {
+                    // Its transaction already wrote the exact handled/no-turn receipt and
+                    // released only its own active claim. Generic finalizers mean UNKNOWN.
+                    continue;
+                }
                 if let Some(id) = update_id {
                     if let Err(error) = shared.store.finish_update_turn(id, result.is_ok()) {
                         tracing::error!("failed to record input turn outcome: {error:#}");

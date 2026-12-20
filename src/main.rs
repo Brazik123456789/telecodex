@@ -38,6 +38,7 @@ async fn main() -> Result<()> {
                 "shared_dialog_protocols":[1], "shared_dialog_default":0,
                 "dialog_control_protocols":[1], "dialog_control_default":0,
                 "turn_settings_snapshots":[1],
+                "review_settings_guard_protocols":[1], "review_settings_guard_default":0,
                 "prepared_material_steer_protocols":[1], "prepared_material_steer_default":0,
                 "question_protocols":[2], "question_protocol_default":1,
                 "activity_send_protocols":[1], "activity_send_default":0,

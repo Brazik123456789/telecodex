@@ -5,6 +5,7 @@ pub mod groups;
 pub mod owner_stop;
 pub mod question_retention;
 pub mod questions;
+pub mod review_settings;
 pub mod shared_dialogs;
 use std::{
     io,

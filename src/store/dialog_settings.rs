@@ -88,6 +88,9 @@ impl Store {
         CREATE TABLE IF NOT EXISTS dialog_settings_members(session_id INTEGER PRIMARY KEY,binding_epoch INTEGER NOT NULL,thread_id TEXT,cwd TEXT NOT NULL,owner_id INTEGER NOT NULL,settings_id TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS dialog_control_receipts(request_nonce TEXT PRIMARY KEY,source_receipt TEXT NOT NULL UNIQUE,virtual_update_id INTEGER NOT NULL UNIQUE,actor_id INTEGER NOT NULL,request TEXT NOT NULL,result TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS turn_settings(turn_id INTEGER PRIMARY KEY,snapshot_json TEXT NOT NULL,digest TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS review_settings_rejections(update_id INTEGER PRIMARY KEY,material_receipt TEXT NOT NULL UNIQUE,guard_digest TEXT NOT NULL,observed_digest TEXT NOT NULL,owner_id INTEGER NOT NULL,session_id INTEGER NOT NULL,scope TEXT NOT NULL,reason TEXT NOT NULL,receipt_json TEXT NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS review_settings_rejections_immutable_update BEFORE UPDATE ON review_settings_rejections BEGIN SELECT RAISE(ABORT,'immutable no-start rejection'); END;
+        CREATE TRIGGER IF NOT EXISTS review_settings_rejections_immutable_delete BEFORE DELETE ON review_settings_rejections BEGIN SELECT RAISE(ABORT,'immutable no-start rejection'); END;
         CREATE TRIGGER IF NOT EXISTS turn_settings_immutable_update BEFORE UPDATE ON turn_settings BEGIN SELECT RAISE(ABORT,'immutable turn settings'); END;
         CREATE TRIGGER IF NOT EXISTS turn_settings_immutable_delete BEFORE DELETE ON turn_settings BEGIN SELECT RAISE(ABORT,'immutable turn settings'); END;")?;
         Ok(())
@@ -293,15 +296,38 @@ impl Store {
         request: &TurnRequest,
         parent: Option<i64>,
     ) -> Result<i64> {
+        self.start_guarded_turn_with_settings(session, request, parent, None)
+    }
+
+    pub fn start_guarded_turn_with_settings(
+        &self,
+        session: &mut SessionRecord,
+        request: &TurnRequest,
+        parent: Option<i64>,
+        guard: Option<(&crate::telegram::ReviewSettingsGuard, i64)>,
+    ) -> Result<i64> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let current = settings(&tx, session.id)?;
         anyhow::ensure!(
             current["scope"] == format!("{}:{}", session.key.chat_id, session.key.thread_id)
                 && current["threadId"] == json!(session.codex_thread_id)
-                && current["cwd"] == json!(session.cwd),
+                && current["cwd"] == json!(session.cwd)
+                && request.session_key == session.key,
             "turn binding changed before snapshot"
         );
+        if let Some((guard, update)) = guard {
+            anyhow::ensure!(
+                parent.is_none() && request.from_user_id == guard.owner_id,
+                "review cannot inherit or steer another turn"
+            );
+            self.validate_review_guard_binding(&tx, guard, update, &current)?;
+            if current["digest"] != guard.expected_effective_digest {
+                self.reject_review_before_start(&tx, guard, update, &current)?;
+                tx.commit()?;
+                return Err(super::review_settings::RejectedBeforeStart.into());
+            }
+        }
         let snapshot = match parent {
             Some(turn) => {
                 let raw: String = tx.query_row("SELECT snapshot_json FROM turn_settings WHERE turn_id=?1 AND json_extract(snapshot_json,'$.sessionId')=?2",params![turn,session.id],|r|r.get(0))?;
@@ -320,6 +346,10 @@ impl Store {
                 wire::digest(&snapshot)
             ],
         )?;
+        if let Some((_, update)) = guard {
+            let changed = tx.execute("UPDATE incoming_updates SET status='started',turn_id=?3,updated_at=?4 WHERE update_id=?1 AND instance_id=?2 AND status='queued' AND turn_id IS NULL", params![update,self.instance_id,turn,now_string()])?;
+            anyhow::ensure!(changed == 1, "sealed review cannot start twice");
+        }
         tx.commit()?;
         session.model = snapshot["model"].as_str().map(str::to_string);
         session.reasoning_effort = snapshot["effort"].as_str().map(str::to_string);

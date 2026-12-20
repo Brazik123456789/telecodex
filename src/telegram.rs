@@ -1320,12 +1320,53 @@ pub struct BrazikaiBatch {
     pub version: u8,
     pub batch_id: String,
     pub messages: Vec<Message>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "review_guard_field"
+    )]
+    pub review_settings_guard: Option<ReviewSettingsGuard>,
+}
+
+fn review_guard_field<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<ReviewSettingsGuard>, D::Error> {
+    // Missing preserves V1; explicit null is a malformed guard, never a downgrade.
+    Ok(Some(ReviewSettingsGuard::deserialize(d)?))
+}
+
+/// Authenticated broker assertion for one explicit, sealed settingsV2 review.
+/// This content identity is not a signature; the broker verifies the signed seal.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ReviewSettingsGuard {
+    pub version: u8,
+    pub material_receipt: String,
+    pub owner_id: i64,
+    pub scope: String,
+    pub session_id: i64,
+    pub thread_id: String,
+    pub binding_epoch: i64,
+    pub settings_id: String,
+    pub expected_effective_digest: String,
 }
 
 impl Update {
     /// This marker is routing eligibility only. The broker shim must authenticate the
     /// signed material and exact native receipt before expanding it or writing upstream.
     pub fn prepared_material_steer_prompt(&self, trusted: bool, enabled: bool) -> Option<String> {
+        if self
+            .brazikai_batch
+            .as_ref()?
+            .review_settings_guard
+            .is_some()
+        {
+            return None;
+        }
+        self.pure_prepared_material_prompt(trusted, enabled)
+    }
+
+    fn pure_prepared_material_prompt(&self, trusted: bool, enabled: bool) -> Option<String> {
         if !enabled
             || self.validate_broker_batch(trusted).is_err()
             || self.brazikai_dialog_control.is_some()
@@ -1368,6 +1409,68 @@ impl Update {
             return None;
         }
         Some(material_prompt(&batch.messages))
+    }
+
+    pub fn validate_review_settings_guard(&self, trusted: bool, enabled: bool) -> Result<()> {
+        let Some(guard) = self
+            .brazikai_batch
+            .as_ref()
+            .and_then(|b| b.review_settings_guard.as_ref())
+        else {
+            return Ok(());
+        };
+        let batch = self.brazikai_batch.as_ref().unwrap();
+        let anchor = self
+            .message
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("review anchor missing"))?;
+        let hexadecimal = |s: &str| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        };
+        anyhow::ensure!(
+            trusted
+                && enabled
+                && self.pure_prepared_material_prompt(trusted, true).is_some()
+                && self.brazikai_group_control.is_none()
+                && self.brazikai_group_input.is_none()
+                && self.brazikai_ui_publication.is_none()
+                && batch
+                    .batch_id
+                    .strip_prefix("human-review:")
+                    .and_then(|id| id.parse::<i64>().ok())
+                    .is_some_and(|id| id > 0)
+                && guard.version == 1
+                && guard.owner_id > 0
+                && guard.session_id > 0
+                && guard.binding_epoch >= 0
+                && !guard.thread_id.is_empty()
+                && guard.thread_id.len() <= 128
+                && hexadecimal(&guard.settings_id)
+                && hexadecimal(&guard.expected_effective_digest)
+                && uuid::Uuid::parse_str(&guard.material_receipt).is_ok()
+                && anchor.text.as_deref()
+                    == Some(
+                        format!(
+                            "Материалы пользователя\n[BRAZIKAI_MATERIAL_V1:{}]",
+                            guard.material_receipt
+                        )
+                        .as_str()
+                    )
+                && anchor
+                    .from
+                    .as_ref()
+                    .is_some_and(|from| from.id == guard.owner_id && !from.is_bot)
+                && guard.scope
+                    == format!(
+                        "{}:{}",
+                        anchor.chat.id,
+                        anchor.message_thread_id.unwrap_or(0)
+                    ),
+            "invalid sealed review settings guard"
+        );
+        Ok(())
     }
 
     /// Validate every constituent before authentication, downloads or native side effects.
