@@ -21,6 +21,7 @@ use uuid::Uuid;
 mod activity;
 mod auth;
 mod conversation_control;
+mod dialog_control;
 mod forum;
 mod groups;
 mod icons;
@@ -251,6 +252,7 @@ impl App {
             &config.startup_admin_ids,
             &session_defaults,
         )?;
+        store.configure_dialog_settings(config.telegram.dialog_control_v1)?;
         question_retention::recover(&store, &telegram, &config.telegram).await?;
         activity::recover(&store, &telegram).await?;
         let codex = CodexRunner::new(config.codex.binary.clone())
@@ -438,6 +440,9 @@ impl App {
     }
 
     async fn process_update(&self, update: crate::telegram::Update) -> Result<()> {
+        if update.brazikai_dialog_control.is_some() {
+            return self.process_dialog_control(&update).await;
+        }
         if update.brazikai_group_control.is_some() {
             return self.process_group_control(&update).await;
         }
@@ -913,7 +918,12 @@ impl App {
                         BridgeCommand::Review(_) | BridgeCommand::RetryTurn { .. }
                     )
             );
-            if !readonly && !task {
+            let settings = self.shared.config.telegram.dialog_control_v1
+                && matches!(
+                    &parsed,
+                    ParsedInput::Bridge(BridgeCommand::Model { .. } | BridgeCommand::Think { .. })
+                );
+            if !readonly && !task && !settings {
                 self.send_status(message.chat.id,message.message_thread_id,"Изменение связанного диалога пока не поддерживается. История и оба входа сохранены.").await?;
                 return Ok(true);
             }
@@ -1270,7 +1280,11 @@ impl App {
                             .shared
                             .store
                             .uncertain_update_ids(user.tg_user_id, session_key)?;
-                        let mut text = format_session_status(&session, &message.chat);
+                        let mut text = format_session_status(
+                            &session,
+                            &message.chat,
+                            self.shared.config.telegram.dialog_control_v1,
+                        );
                         if !uncertain.is_empty() {
                             text.push_str(&format!("\n\nUnconfirmed inputs in this topic: `{uncertain:?}`. Codex may have received them; review the conversation before retrying. They will not be resent automatically."));
                         }
@@ -1383,18 +1397,54 @@ impl App {
                 }
                 BridgeCommand::Model { model } => {
                     let session = self.ensure_session(session_key, user.tg_user_id)?;
+                    let model_default = if self.shared.config.telegram.dialog_control_v1 {
+                        None
+                    } else {
+                        self.shared.config.codex.default_model.as_deref()
+                    };
                     if let Some(model) = model {
+                        if self.shared.config.telegram.dialog_control_v1 {
+                            anyhow::ensure!(
+                                self.shared.store.dialog_settings(session_key)?["ownerId"]
+                                    == user.tg_user_id,
+                                "dialog owner required"
+                            );
+                        }
                         let next_model = if model == "-" || model.eq_ignore_ascii_case("default") {
-                            self.shared.config.codex.default_model.clone()
+                            if self.shared.config.telegram.dialog_control_v1 {
+                                None
+                            } else {
+                                self.shared.config.codex.default_model.clone()
+                            }
                         } else {
                             Some(model)
                         };
+                        if self.shared.config.telegram.dialog_control_v1 {
+                            if let Some(model) = &next_model {
+                                anyhow::ensure!(
+                                    self.shared
+                                        .codex
+                                        .read_models()
+                                        .await?
+                                        .iter()
+                                        .any(|m| &m.id == model),
+                                    "model unavailable"
+                                );
+                            }
+                        }
                         self.shared
                             .store
                             .set_session_model(session_key, next_model.as_deref())?;
+                        if self.shared.config.telegram.dialog_control_v1 {
+                            self.shared.store.audit(
+                                Some(user.tg_user_id),
+                                "dialog_model",
+                                self.shared.store.dialog_settings(session_key)?,
+                            )?;
+                        }
                         let label = next_model
                             .as_deref()
-                            .or(self.shared.config.codex.default_model.as_deref())
+                            .or(model_default)
                             .unwrap_or("Codex default");
                         self.send_status(
                             message.chat.id,
@@ -1406,7 +1456,7 @@ impl App {
                         let label = session
                             .model
                             .as_deref()
-                            .or(self.shared.config.codex.default_model.as_deref())
+                            .or(model_default)
                             .unwrap_or("Codex default");
                         let auth_status = self.shared.codex.auth_status().await?;
                         let available_models = if auth_status.authenticated {
@@ -1438,7 +1488,7 @@ impl App {
                                 quick_commands: model_quick_commands(
                                     &available_models,
                                     session.model.as_deref(),
-                                    self.shared.config.codex.default_model.as_deref(),
+                                    model_default,
                                 ),
                             },
                         )
@@ -1448,6 +1498,13 @@ impl App {
                 BridgeCommand::Think { level } => {
                     let session = self.ensure_session(session_key, user.tg_user_id)?;
                     if let Some(level) = level {
+                        if self.shared.config.telegram.dialog_control_v1 {
+                            anyhow::ensure!(
+                                self.shared.store.dialog_settings(session_key)?["ownerId"]
+                                    == user.tg_user_id,
+                                "dialog owner required"
+                            );
+                        }
                         let next_level = if is_clear_value(&level) {
                             None
                         } else {
@@ -1457,6 +1514,13 @@ impl App {
                         self.shared
                             .store
                             .set_session_reasoning_effort(session_key, next_level.as_deref())?;
+                        if self.shared.config.telegram.dialog_control_v1 {
+                            self.shared.store.audit(
+                                Some(user.tg_user_id),
+                                "dialog_effort",
+                                self.shared.store.dialog_settings(session_key)?,
+                            )?;
+                        }
                         let label = next_level.as_deref().unwrap_or("Codex default");
                         self.send_status(
                             message.chat.id,
@@ -1468,7 +1532,11 @@ impl App {
                         let label = session
                             .reasoning_effort
                             .as_deref()
-                            .or(self.shared.config.codex.default_reasoning_effort.as_deref())
+                            .or(if self.shared.config.telegram.dialog_control_v1 {
+                                None
+                            } else {
+                                self.shared.config.codex.default_reasoning_effort.as_deref()
+                            })
                             .unwrap_or("Codex default");
                         self.send_command_help(
                             message.chat.id,

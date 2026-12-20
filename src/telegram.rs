@@ -337,6 +337,12 @@ impl TelegramClient {
         Ok(())
     }
 
+    pub async fn dialog_result(&self, response: &serde_json::Value) -> Result<()> {
+        let accepted: bool = self.post("brazikaiDialogResult", Some(response)).await?;
+        anyhow::ensure!(accepted, "broker rejected dialog result");
+        Ok(())
+    }
+
     pub async fn group_result(&self, response: &serde_json::Value) -> Result<()> {
         let _: bool = self.post("brazikaiGroupResult", Some(response)).await?;
         Ok(())
@@ -1153,6 +1159,8 @@ pub struct Update {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brazikai_group_control: Option<crate::group::Control>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brazikai_dialog_control: Option<crate::dialog_control::Request>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brazikai_ui_publication: Option<UiPublication>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brazikai_conversation_control: Option<crate::conversation_control::Request>,
@@ -1191,6 +1199,7 @@ impl Update {
     pub fn prepared_material_steer_prompt(&self, trusted: bool, enabled: bool) -> Option<String> {
         if !enabled
             || self.validate_broker_batch(trusted).is_err()
+            || self.brazikai_dialog_control.is_some()
             || self.brazikai_question_reply.is_some()
             || self.brazikai_conversation_control.is_some()
             || self.callback_query.is_some()

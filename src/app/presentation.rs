@@ -770,6 +770,7 @@ pub(super) fn current_session_label(
 pub(super) fn format_session_status(
     session: &crate::models::SessionRecord,
     chat: &crate::telegram::Chat,
+    effective_settings: bool,
 ) -> String {
     let telegram_title = escape_markdown_label(&session_title_label(session, chat));
     let codex_title = session
@@ -802,12 +803,13 @@ pub(super) fn format_session_status(
     } else {
         "idle"
     };
-    let model = runtime
+    let settings_runtime = runtime.as_ref().filter(|_| !effective_settings);
+    let model = settings_runtime
         .as_ref()
         .and_then(|value| value.model.as_deref())
         .or(session.model.as_deref())
         .unwrap_or("default");
-    let reasoning = runtime
+    let reasoning = settings_runtime
         .as_ref()
         .and_then(|value| value.reasoning_effort.as_deref())
         .or(session.reasoning_effort.as_deref())
@@ -842,8 +844,18 @@ pub(super) fn format_session_status(
         .map(|m| m.as_str())
         .unwrap_or("native (not overridden)");
 
+    let model_label = if effective_settings {
+        "next-turn model"
+    } else {
+        "model"
+    };
+    let reasoning_label = if effective_settings {
+        "next-turn reasoning"
+    } else {
+        "reasoning"
+    };
     format!(
-        "**Current Telegram session:** {telegram_title}\n- codex session title: {codex_title}\n- state: `{state}`\n- cwd: `{}`\n- codex thread: `{}`\n- model: `{model}`\n- reasoning: `{reasoning}`\n- fast: `{fast}`\n- next-turn mode: `{collaboration}`\n- approval: `{}`\n- sandbox: `{}`\n- search: `{}`\n- prompt: `{prompt}`",
+        "**Current Telegram session:** {telegram_title}\n- codex session title: {codex_title}\n- state: `{state}`\n- cwd: `{}`\n- codex thread: `{}`\n- {model_label}: `{model}`\n- {reasoning_label}: `{reasoning}`\n- fast: `{fast}`\n- next-turn mode: `{collaboration}`\n- approval: `{}`\n- sandbox: `{}`\n- search: `{}`\n- prompt: `{prompt}`",
         session.cwd.display(),
         codex_thread,
         approval,

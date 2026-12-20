@@ -6,6 +6,7 @@ mod commands;
 mod config;
 mod conversation_control;
 mod delivery;
+mod dialog_control;
 mod group;
 mod limits;
 mod models;
@@ -35,6 +36,8 @@ async fn main() -> Result<()> {
                 "group_material_protocols":[1], "group_material_default":0,
                 "group_control_protocols":[1], "group_control_default":0,
                 "shared_dialog_protocols":[1], "shared_dialog_default":0,
+                "dialog_control_protocols":[1], "dialog_control_default":0,
+                "turn_settings_snapshots":[1],
                 "prepared_material_steer_protocols":[1], "prepared_material_steer_default":0,
                 "question_protocols":[2], "question_protocol_default":1,
                 "activity_send_protocols":[1], "activity_send_default":0,

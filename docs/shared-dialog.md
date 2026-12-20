@@ -61,7 +61,10 @@ Missing topic сохраняет membership и возвращает ошибку
 Автоматические forum sync/dedup/cleanup пропускают linked sessions.
 
 Изменение/new/clear/use/attach/transfer/rebind/unlink/settings для связанных
-sessions пока unsupported до mutation. Read-only metadata и `/stop` своего
+sessions пока unsupported до mutation. Opt-in [typed dialog controls v1](dialog-controls-v1.md) отдельно разрешает
+только согласованные model/effort overlay без изменения immutable session;
+остальные перечисленные mutations остаются unsupported.
+Read-only metadata и `/stop` своего
 адреса сохраняются. Stop другого входа не отменяет активную задачу; после точного
 terminal и transport quiescence withdrawal note передаётся следующему новому turn
 через explicit shared membership, включая смену входа. Участник группы остаётся

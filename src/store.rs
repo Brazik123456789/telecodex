@@ -1,5 +1,6 @@
 pub mod activity;
 pub mod delivery;
+pub mod dialog_settings;
 pub mod groups;
 pub mod owner_stop;
 pub mod question_retention;
@@ -29,6 +30,7 @@ pub const INSTANCE_LOCK_LOST_ERROR: &str = "Telecodex database instance lock was
 pub struct Store {
     conn: Mutex<Connection>,
     instance_id: String,
+    dialog_settings_enabled: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Debug, Clone)]
@@ -68,6 +70,7 @@ impl Store {
         let store = Self {
             conn: Mutex::new(conn),
             instance_id,
+            dialog_settings_enabled: std::sync::atomic::AtomicBool::new(false),
         };
         store.init_schema()?;
         store.init_question_schema()?;
@@ -77,6 +80,7 @@ impl Store {
         store.init_group_schema()?;
         store.init_shared_dialog_schema()?;
         store.init_owner_stop_schema()?;
+        store.init_dialog_settings_schema()?;
         let stale_cutoff = stale_instance_cutoff();
         store.claim_instance_lock(&stale_cutoff)?;
         store.recover_shared_dialogs()?;
@@ -545,7 +549,7 @@ impl Store {
 
     pub fn get_session(&self, key: SessionKey) -> Result<Option<SessionRecord>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
-        conn.query_row(
+        let mut session = conn.query_row(
             "SELECT id, chat_id, thread_id, session_title, codex_thread_id, force_fresh_thread, cwd, model, reasoning_effort, session_prompt, sandbox_mode, approval_policy,
                     search_mode, add_dirs_json, creator_user_id, busy, last_assistant_text, updated_at, service_tier, collaboration_mode
              FROM sessions
@@ -554,7 +558,11 @@ impl Store {
             map_session,
         )
         .optional()
-        .map_err(Into::into)
+        ?;
+        if let Some(ref mut session) = session {
+            Self::apply_effective_settings(&conn, session)?;
+        }
+        Ok(session)
     }
 
     pub fn list_chat_sessions(&self, chat_id: i64) -> Result<Vec<SessionRecord>> {
@@ -567,8 +575,11 @@ impl Store {
              ORDER BY updated_at DESC, id DESC",
         )?;
         let rows = stmt.query_map(params![chat_id], map_session)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(Into::into)
+        let mut sessions = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        for session in &mut sessions {
+            Self::apply_effective_settings(&conn, session)?;
+        }
+        Ok(sessions)
     }
 
     pub fn delete_session(&self, key: SessionKey) -> Result<()> {
@@ -605,11 +616,18 @@ impl Store {
     }
 
     pub fn set_session_codex_thread(&self, key: SessionKey, codex_thread_id: &str) -> Result<()> {
-        self.update_session_field(
-            key,
-            "UPDATE sessions SET manual_generation=manual_generation+CASE WHEN codex_thread_id IS NOT ?3 THEN 1 ELSE 0 END, question_epoch=question_epoch+CASE WHEN codex_thread_id IS NOT ?3 THEN 1 ELSE 0 END, codex_thread_id = ?3, force_fresh_thread = 0, updated_at = ?4 WHERE chat_id = ?1 AND thread_id = ?2",
-            params![key.chat_id, key.thread_id, codex_thread_id, now_string()],
-        )
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let session: i64 = tx.query_row(
+            "SELECT id FROM sessions WHERE chat_id=?1 AND thread_id=?2",
+            params![key.chat_id, key.thread_id],
+            |r| r.get(0),
+        )?;
+        let prior = Self::settings_for_session(&tx, session)?;
+        tx.execute("UPDATE sessions SET manual_generation=manual_generation+CASE WHEN codex_thread_id IS NOT ?2 THEN 1 ELSE 0 END,question_epoch=question_epoch+CASE WHEN codex_thread_id IS NOT ?2 THEN 1 ELSE 0 END,codex_thread_id=?2,force_fresh_thread=0,updated_at=?3 WHERE id=?1",params![session,codex_thread_id,now_string()])?;
+        Self::adopt_initial_settings(&tx, &prior)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Explicit operator attachment invalidates controls even when the ID is unchanged.
@@ -813,6 +831,12 @@ impl Store {
     }
 
     pub fn set_session_model(&self, key: SessionKey, model: Option<&str>) -> Result<()> {
+        if self
+            .dialog_settings_enabled
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return self.set_effective_setting(key, crate::dialog_control::Kind::SetModel, model);
+        }
         self.update_session_field(
             key,
             "UPDATE sessions SET model = ?3, updated_at = ?4 WHERE chat_id = ?1 AND thread_id = ?2",
@@ -825,6 +849,16 @@ impl Store {
         key: SessionKey,
         reasoning_effort: Option<&str>,
     ) -> Result<()> {
+        if self
+            .dialog_settings_enabled
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return self.set_effective_setting(
+                key,
+                crate::dialog_control::Kind::SetEffort,
+                reasoning_effort,
+            );
+        }
         self.update_session_field(
             key,
             "UPDATE sessions SET reasoning_effort = ?3, updated_at = ?4 WHERE chat_id = ?1 AND thread_id = ?2",
