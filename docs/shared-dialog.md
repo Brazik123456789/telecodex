@@ -38,6 +38,39 @@ Receipt: `status:"linked"`, `linkId`, `ownerId`, `sourceScope`, `targetScope`,
 binding epoch увеличиваются на 1. Повтор exact identity с новым request nonce
 возвращает исходный receipt; изменённая identity того же ID отклоняется.
 
+## Пустая generation после owner New
+
+Literal never-used target остаётся совместимым. Для использованного target один
+`NULL thread` не доказывает пустоту: необходимы exact owner/scope/session/cwd,
+manual generation/group epoch, `force_fresh_thread=1`, idle и отсутствие pending,
+questions, UNKNOWN и новой активности. Старые turns, snapshots и provider history
+сохраняются; SQL cleanup не является частью подключения.
+
+Будущий qualified `newGroup` атомарно записывает append-only
+`group_new_generations`: exact tuple, native update/nonce и MAX local turn boundary.
+Link повторно сверяет handled origin и boundary в той же transaction с receipt и
+settings adoption. Old generation marker, поздний turn/input или неизвестный исход
+не дают разрешения. Read-only metadata и доказанно не committed `linkShared`
+не заставляют повторять уже выполненный New.
+
+Для уже выполненного pre-upgrade New действует узкий legacy bridge: нет transfer/
+shared/recreated-slot ambiguity; число ВСЕХ preserved New attempts exact scope
+равно `groupEpoch-1`, каждый canonical/owner/handled. Последний target turn обязан
+иметь immutable ordinary snapshot exact предыдущих epochs (`current-1`), exact
+owner/session/scope/cwd и nonnull old thread. Более старые rows допускаются только
+как AUTOINCREMENT prefix до этого anchor; каждый turn completed, каждый native
+input settled и имеет sequence до New. Любые имеющиеся snapshots также проверяются.
+Таким образом, `handled` отдельно, timestamp или произвольный старый New не служат
+доказательством. Ambiguous legacy target остаётся fenced; повтор New автоматически
+не запускается. Протокол/capabilities и reply-address contract не меняются.
+
+Canonical additive DDL — `src/store/schema/group_new_generations.sql`, Rust читает
+его через `include_str!`. Для уже существующей установки root может после STOPPED
+и backup применить этот exact empty schema перед запуском broker lease и проверить,
+что старые table counts/history не изменились, а marker rows не созданы. Тот же SQL
+копируется в immutable build artifact; SHA256 фиксируется в qualification receipt.
+Это подготовка схемы, не доказательство New или разрешение live activation.
+
 ## Durable execution lane и адрес доставки
 
 `shared_dialog_links` хранит exact membership и одну lane. Таблица
@@ -77,6 +110,8 @@ CARGO_TARGET_DIR=/path/to/shared-target cargo test --locked --no-default-feature
 CARGO_TARGET_DIR=/path/to/shared-target cargo clippy --locked --no-default-features --all-targets -- -D warnings
 cargo fmt --all --check
 python3 tests/shared_dialog_io.py /absolute/path/to/telecodex
+python3 tests/shared_dialog_io.py /absolute/path/to/telecodex --used-group-new-link
+python3 tests/shared_dialog_io.py /absolute/path/to/telecodex --used-group-new-link --legacy-new-binary /absolute/path/to/pre-upgrade-telecodex
 ```
 
 SQLite tests проверяют identity/idle negatives, concurrent claims до ACK,

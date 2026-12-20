@@ -124,9 +124,20 @@ impl Store {
                 && tcwd == cwd,
             "shared binding changed"
         );
-        let conflict:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM shared_dialog_links WHERE source_session_id IN(?1,?2) OR target_session_id IN(?1,?2)) OR EXISTS(SELECT 1 FROM sessions WHERE codex_thread_id=?3 AND id!=?1) OR EXISTS(SELECT 1 FROM turns WHERE session_id=?2)",params![sid,tid,thread],|r|r.get(0))?;
+        Self::qualify_fresh_group_target(
+            &tx,
+            target,
+            tid,
+            owner,
+            tepoch,
+            group_epoch,
+            &cwd,
+            update_id,
+        )?;
+        let conflict:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM shared_dialog_links WHERE source_session_id IN(?1,?2) OR target_session_id IN(?1,?2)) OR EXISTS(SELECT 1 FROM sessions WHERE codex_thread_id=?3 AND id!=?1)",params![sid,tid,thread],|r|r.get(0))?;
         anyhow::ensure!(!conflict, "shared destination occupied or duplicate");
         for (key, session) in [(source, sid), (target, tid)] {
+            Self::group_scope_uncertainty(&tx, key, update_id)?;
             let held:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM incoming_updates WHERE update_id!=?3 AND status IN ('received','processing','queued','steering','answering','started','undetermined','question_saved') AND COALESCE(json_extract(payload_json,'$.message.chat.id'),json_extract(payload_json,'$.callback_query.message.chat.id'))=?1 AND COALESCE(json_extract(payload_json,'$.message.message_thread_id'),json_extract(payload_json,'$.callback_query.message.message_thread_id'),0)=?2) OR EXISTS(SELECT 1 FROM turns WHERE session_id=?4 AND status='running') OR EXISTS(SELECT 1 FROM question_sets_v2 q JOIN question_items_v2 i ON i.token=q.token WHERE q.session_id=?4 AND q.revoked=0 AND i.answer IS NULL) OR EXISTS(SELECT 1 FROM group_closed_scopes WHERE chat_id=?1 AND thread_id=?2) OR EXISTS(SELECT 1 FROM owner_stop_intents WHERE session_id=?4 AND (provider_turn IS NULL OR quiesced_at IS NULL))",params![key.chat_id,key.thread_id,update_id,session],|r|r.get(0))?;
             anyhow::ensure!(!held, "scope has pending, closed or unknown work");
         }
