@@ -27,3 +27,17 @@ Telegram or poll for them.
 The local deployment must preserve input journals and existing native bindings.
 Install the qualified binary at an idle boundary; retain the prior executable
 for rollback and never restore an older conversation database over new input.
+
+
+Display recovery (Issue #55) keeps raw session labels separate from presentation.
+Explicit `/rename`, authorized topic edits and custom `/new <name>` always win,
+including a deliberate literal `Материалы пользователя`. Blank labels and that
+exact legacy automatic placeholder can use a saved `session_index` name of the
+same bound thread only after matching its cwd or an operator-configured catalog
+source alias. Missing or mismatched metadata uses `Новый чат · YYYY-MM-DD`, with
+SQLite creation time or a persisted new-conversation boundary, never updated_at.
+No model request, thread switch, native-history rewrite or material replay occurs.
+Prepared material and forwarded data are excluded from first-message auto naming;
+the signed input bytes and material provenance remain unchanged. Broker session
+receipts expose this display title together with the existing binding identity.
+Live Telegram acceptance and deployment are separate from synthetic tests.

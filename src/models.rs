@@ -58,6 +58,7 @@ pub struct SessionRecord {
     pub id: i64,
     pub key: SessionKey,
     pub session_title: Option<String>,
+    pub display_title: Option<String>,
     pub codex_thread_id: Option<String>,
     pub force_fresh_thread: bool,
     pub updated_at: String,

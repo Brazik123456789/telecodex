@@ -103,8 +103,26 @@ pub fn row(thread: &Value, attach_supported: bool) -> Result<Value> {
     let updated = thread["updatedAt"]
         .as_i64()
         .ok_or_else(|| anyhow::anyhow!("missing updatedAt"))?;
+    let title = thread["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            thread["preview"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "Материалы пользователя")
+        })
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            thread["createdAt"]
+                .as_i64()
+                .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+                .map(|date| format!("Новый чат · {}", date.format("%Y-%m-%d")))
+                .unwrap_or_else(|| "Новый чат".into())
+        });
     Ok(
-        json!({"id":id,"title":thread["name"].as_str().filter(|s| !s.is_empty()).or(thread["preview"].as_str()).unwrap_or("Conversation").chars().take(240).collect::<String>(),
+        json!({"id":id,"title":title.chars().take(240).collect::<String>(),
         "updatedAt":updated.saturating_mul(1000),"cwd":thread["cwd"],"projectId":thread["projectId"],
         "status":status(thread),"canAttach":attach_supported && attachable(thread)}),
     )
@@ -179,6 +197,19 @@ pub fn history(page: &Value, limit: usize) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn catalog_placeholder_uses_creation_date_but_explicit_literal_name_wins() {
+        let mut thread = json!({"id":"exact","updatedAt":1900000000,"createdAt":1797552000,"preview":"Материалы пользователя","status":{"type":"idle"}});
+        let before = row(&thread, true).unwrap()["title"].clone();
+        assert_eq!(before, "Новый чат · 2026-12-18");
+        thread["updatedAt"] = json!(2000000000);
+        assert_eq!(row(&thread, true).unwrap()["title"], before);
+        thread["name"] = json!("Материалы пользователя");
+        assert_eq!(
+            row(&thread, true).unwrap()["title"],
+            "Материалы пользователя"
+        );
+    }
     #[test]
     fn public_history_is_chronological_and_excludes_private_items() {
         let result=history(&json!({"data":[{"itemsView":"full","items":[{"type":"agentMessage","id":"a","text":"public"},{"type":"reasoning","text":"private"},{"type":"commandExecution","aggregatedOutput":"secret"}]},{"itemsView":"full","items":[{"type":"userMessage","id":"u","content":[{"type":"text","text":"hello"},{"type":"image","url":"private"}]}]}],"nextCursor":"older"}),6).unwrap();

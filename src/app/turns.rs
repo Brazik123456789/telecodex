@@ -2129,6 +2129,7 @@ mod tests {
             id: 1,
             key: SessionKey::new(1, Some(2)),
             session_title: None,
+            display_title: None,
             codex_thread_id: None,
             force_fresh_thread: false,
             updated_at: "2026-03-13T10:00:00Z".to_string(),
