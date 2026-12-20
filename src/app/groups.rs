@@ -87,7 +87,11 @@ impl App {
                             "scope has active worker"
                         );
                     }
-                    self.shared.store.group_new_session(key, c.owner_id)
+                    self.shared.store.group_new_session_from_update(
+                        key,
+                        c.owner_id,
+                        Some((update.update_id, &c.request_nonce)),
+                    )
                 }
                 "session" => {
                     let key = group::scope(c.params.scope.as_deref().context("scope required")?)?;

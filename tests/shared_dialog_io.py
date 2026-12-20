@@ -26,7 +26,7 @@ def wait(predicate, detail=lambda: '', seconds=12):
     raise AssertionError('shared-dialog fixture timeout: ' + str(detail()))
 
 
-def main(binary, dialog_controls=False, exclusive_transfer=False, review_settings_guard=False, review_settings_prelink=False):
+def main(binary, dialog_controls=False, exclusive_transfer=False, review_settings_guard=False, review_settings_prelink=False, used_group_new_link=False, legacy_new_binary=None):
     with tempfile.TemporaryDirectory(prefix='native-shared-dialog-') as name:
         root = pathlib.Path(name)
         dbpath = root / 'state.sqlite'
@@ -50,7 +50,7 @@ def done(thread,turn,label):
  send({'method':'item/agentMessage/delta','params':{'threadId':thread,'turnId':turn,'itemId':'answer','delta':'final/'+label}})
  send({'method':'item/completed','params':{'threadId':thread,'turnId':turn,'item':{'type':'agentMessage','phase':'final_answer','id':'answer','text':'final/'+label}}})
  send({'method':'turn/completed','params':{'threadId':thread,'turn':{'id':turn,'status':'completed'}}})
-thread='native-shared-exact';turn=''
+thread='native-group-old' if (root/'old-group-mode').exists() else 'native-shared-exact';turn=''
 for line in sys.stdin:
  r=json.loads(line);method=r.get('method');rid=r.get('id');p=r.get('params',{})
  with open(root/'rpc.log','a') as f:f.write(json.dumps(r)+'\\n')
@@ -136,7 +136,7 @@ import_cli_history=false
 import_desktop_history=false
 ''')
         env = dict(os.environ, HOME=name, CODEX_HOME=str(root / 'home'), RUST_LOG='warn')
-        process = subprocess.Popen([binary, str(cfg)], cwd=root, env=env,
+        process = subprocess.Popen([legacy_new_binary or binary, str(cfg)], cwd=root, env=env,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         counter = 0
 
@@ -245,6 +245,55 @@ import_desktop_history=false
             wait(lambda: status(first, 'settled'), lambda: (query('SELECT * FROM incoming_updates'), rpc()))
             source = control('session', {'scope': '100:0'})['result']
             target = control('bindGroup', {'scope': '-100:7'})['result']
+            if used_group_new_link:
+                # Run the existing immutable pre-upgrade binary through real New first.
+                # No SQL writes/deletes manufacture proof or remove old history.
+                (root/'old-group-mode').touch()
+                (root/'ack-group-active').touch(); (root/'finish-group-active').touch()
+                for _ in range(2):
+                    group,_=group_input('old-group-used',target['groupEpoch'])
+                    rid=submit(group)
+                    wait(lambda:status(rid,'settled'),lambda:(query('SELECT update_id,status FROM incoming_updates'),rpc()))
+                (root/'old-group-mode').unlink()
+                old_target=control('session',{'scope':'-100:7'})['result']
+                assert old_target['threadId']=='native-group-old'
+                history=query('SELECT * FROM turns WHERE session_id=? ORDER BY id',(target['sessionId'],))
+                snapshots=query('SELECT * FROM turn_settings WHERE turn_id IN (SELECT id FROM turns WHERE session_id=?) ORDER BY turn_id',(target['sessionId'],))
+                fresh=control('newGroup',{'scope':'-100:7'})['result']
+                assert fresh['sessionId']==target['sessionId'] and fresh['threadId'] is None
+                assert fresh['bindingEpoch']==old_target['bindingEpoch']+1 and fresh['groupEpoch']==old_target['groupEpoch']+1
+                assert query('SELECT force_fresh_thread FROM sessions WHERE id=?',(target['sessionId'],))==[(1,)]
+                params={'linkId':str(uuid.uuid4()),'sourceScope':'100:0','targetScope':'-100:7','expectedSessionId':source['sessionId'],'expectedBindingEpoch':source['bindingEpoch'],
+                    'expectedTargetSessionId':fresh['sessionId'],'expectedTargetBindingEpoch':fresh['bindingEpoch'],'expectedGroupEpoch':fresh['groupEpoch'],'expectedThreadId':source['threadId'],'expectedCwd':source['cwd']}
+                if legacy_new_binary:
+                    assert not query("SELECT name FROM sqlite_master WHERE name='group_new_generations'")
+                    assert 'error' in control('linkShared',params), 'old native must retain the diagnostic used-target refusal'
+                    wait(lambda:status(counter,'handled'))
+                    assert query('SELECT * FROM turns WHERE session_id=? ORDER BY id',(target['sessionId'],))==history
+                    process.terminate(); _,error=process.communicate(timeout=5)
+                    process=subprocess.Popen([binary,str(cfg)],cwd=root,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,text=True)
+                    wait(lambda:query("SELECT name FROM sqlite_master WHERE name='group_new_generations'"))
+                    assert query('SELECT count(*) FROM group_new_generations')==[(0,)]
+                receipt=control('linkShared',params)['result']
+                assert receipt['status']=='linked' and receipt['threadId']==source['threadId']
+                assert query('SELECT * FROM turns WHERE session_id=? ORDER BY id',(target['sessionId'],))==history
+                assert query('SELECT * FROM turn_settings WHERE turn_id IN (SELECT id FROM turns WHERE session_id=?) ORDER BY turn_id',(target['sessionId'],))==snapshots
+                owner,_=dialog('readSettings','100:0',100); member,_=dialog('readSettings')
+                for field in ['settingsId','revision','model','effort','digest']:
+                    assert owner['result'][field]==member['result'][field],field
+                assert member['result']['model']=='synthetic-model' and member['result']['effort']=='low'
+                group,_=group_input('new-shared-group',receipt['groupEpoch'])
+                rid=submit(group);wait(lambda:status(rid,'settled'),lambda:(query('SELECT update_id,status FROM incoming_updates'),rpc()))
+                starts=[r for r in rpc() if r.get('method')=='turn/start']
+                assert len(starts)==4 and starts[-1]['params']['threadId']==source['threadId']
+                assert starts[-1]['params']['model']=='synthetic-model' and starts[-1]['params']['effort']=='low'
+                sent=[p for method,p in calls if method in ('sendMessage','editMessageText') and 'final/group-active' in html.unescape(p.get('text',''))]
+                assert sent and all(p['chat_id']==-100 and p.get('message_thread_id',0)==7 for p in sent)
+                assert query('SELECT count(*) FROM turns WHERE session_id=?',(target['sessionId'],))==[(3,)]
+                assert query('SELECT count(*) FROM turns WHERE session_id=? AND id<=?',(target['sessionId'],history[-1][0]))==[(2,)]
+                assert not query("SELECT update_id FROM incoming_updates WHERE status='undetermined'")
+                print(json.dumps({'scenario':'used_group_new_shared_link','legacy_upgrade':bool(legacy_new_binary),'old_turns_preserved':len(history),'same_source_thread_and_settings':True,'old_native_refusal_retained':bool(legacy_new_binary),'real_native_new_turns':4}),flush=True)
+                return
             if exclusive_transfer:
                 before, old_source = dialog('readSettings','100:0',100)
                 dialog('setModel',params={'expectedRevision':0,'value':'alternate-model'})
@@ -503,4 +552,4 @@ import_desktop_history=false
 
 
 if __name__ == '__main__':
-    main(str(pathlib.Path(sys.argv[1]).resolve()), any(flag in sys.argv[2:] for flag in ['--dialog-controls','--exclusive-transfer','--review-settings-guard','--review-settings-prelink']), '--exclusive-transfer' in sys.argv[2:], '--review-settings-guard' in sys.argv[2:], '--review-settings-prelink' in sys.argv[2:])
+    main(str(pathlib.Path(sys.argv[1]).resolve()), any(flag in sys.argv[2:] for flag in ['--dialog-controls','--exclusive-transfer','--review-settings-guard','--review-settings-prelink','--used-group-new-link']), '--exclusive-transfer' in sys.argv[2:], '--review-settings-guard' in sys.argv[2:], '--review-settings-prelink' in sys.argv[2:], '--used-group-new-link' in sys.argv[2:], str(pathlib.Path(sys.argv[sys.argv.index('--legacy-new-binary')+1]).resolve()) if '--legacy-new-binary' in sys.argv[2:] else None)

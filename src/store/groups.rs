@@ -9,6 +9,10 @@ impl Store {
         CREATE TABLE IF NOT EXISTS group_transfers(id TEXT PRIMARY KEY,request TEXT NOT NULL,receipt TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS group_input_authority(update_id INTEGER PRIMARY KEY,grant_id TEXT NOT NULL UNIQUE,session_id INTEGER NOT NULL,owner_id INTEGER NOT NULL,author_id INTEGER NOT NULL,binding_epoch INTEGER NOT NULL,policy_version INTEGER NOT NULL,material_receipt TEXT NOT NULL UNIQUE);
         CREATE TABLE IF NOT EXISTS group_turn_authority(turn_id INTEGER PRIMARY KEY,session_id INTEGER NOT NULL,owner_id INTEGER NOT NULL,author_id INTEGER NOT NULL,binding_epoch INTEGER NOT NULL,grant_id TEXT NOT NULL);")?;
+        self.conn
+            .lock()
+            .unwrap()
+            .execute_batch(include_str!("schema/group_new_generations.sql"))?;
         Ok(())
     }
     pub fn group_scope_closed(&self, key: SessionKey) -> Result<bool> {
@@ -64,7 +68,16 @@ impl Store {
         drop(conn);
         self.group_session(key, owner)
     }
+    #[cfg(test)]
     pub fn group_new_session(&self, key: SessionKey, owner: i64) -> Result<Value> {
+        self.group_new_session_from_update(key, owner, None)
+    }
+    pub fn group_new_session_from_update(
+        &self,
+        key: SessionKey,
+        owner: i64,
+        origin: Option<(i64, &str)>,
+    ) -> Result<Value> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let session:i64=tx.query_row("SELECT s.id FROM sessions s JOIN group_bindings g ON g.session_id=s.id WHERE s.chat_id=?1 AND s.thread_id=?2 AND s.creator_user_id=?3 AND g.owner_id=?3 AND s.busy=0",params![key.chat_id,key.thread_id,owner],|r|r.get(0))?;
@@ -81,6 +94,9 @@ impl Store {
             "UPDATE question_sets_v2 SET revoked=1 WHERE session_id=?1",
             [session],
         )?;
+        if let Some((update, nonce)) = origin {
+            self.record_group_new_generation(&tx, key, session, owner, update, nonce)?;
+        }
         tx.commit()?;
         drop(conn);
         self.group_session(key, owner)
