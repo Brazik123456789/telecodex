@@ -756,6 +756,17 @@ impl TelegramClient {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&body) else {
             return ActivityPresence::Unknown;
         };
+        // A probe never turns a rate rejection into presence evidence, but its
+        // actual typed response must pace all outbound traffic just like post_activity.
+        if status == StatusCode::TOO_MANY_REQUESTS && value["ok"] == false {
+            if let Some(retry_after) = value
+                .get("parameters")
+                .and_then(|v| serde_json::from_value::<ResponseParameters>(v.clone()).ok())
+                .and_then(|parameters| parameters.retry_after)
+            {
+                self.outbound.backoff(chat, retry_after).await;
+            }
+        }
         classify_activity_presence(status, &value, &request, topic_id)
     }
 
@@ -2665,5 +2676,110 @@ mod activity_outbound_tests {
                 .await,
             ActivityPresence::Unknown
         );
+    }
+    #[tokio::test]
+    async fn activity_probe_429_preserves_global_backoff_for_probe_and_final_send() {
+        use serde_json::json;
+        let http_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = http_count.clone();
+        let (api, server) = crate::telegram::tests::serve_api_before_reply(
+            vec![
+                (
+                    429,
+                    json!({"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":60}}),
+                ),
+                (
+                    200,
+                    json!({"ok":true,"result":{"message_id":11,"chat":{"id":1,"type":"private"},"message_thread_id":2,"text":"💬","entities":[{"type":"custom_emoji","offset":0,"length":2,"custom_emoji_id":"5240044552785515211"}]}}),
+                ),
+                (
+                    200,
+                    json!({"ok":true,"result":{"message_id":12,"chat":{"id":2,"type":"private"},"text":"Useful final answer"}}),
+                ),
+            ],
+            move |_| {
+                observed.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        let client = TelegramClient::new("synthetic".into(), api);
+        let cancel = CancellationToken::new();
+        let before = Instant::now();
+        assert_eq!(
+            client
+                .probe_activity_message(
+                    EditMessageText::html(1, 11, ACTIVITY_WORKING_HTML.into()),
+                    2,
+                    &cancel,
+                    |_| Ok(())
+                )
+                .await,
+            ActivityPresence::Unknown
+        );
+        {
+            let state = client.outbound.state.lock().unwrap();
+            let four_seconds = before + Duration::from_secs(4);
+            let server_deadline = before + Duration::from_secs(60);
+            assert!(state.rate.next_available_at(1, four_seconds) >= server_deadline);
+            assert!(
+                state.rate.next_available_at(2, four_seconds) >= server_deadline,
+                "probe retry_after must reach the global limiter, including another chat's final answer"
+            );
+        }
+        let dispatches = std::sync::atomic::AtomicUsize::new(0);
+        let mut next_probe = Box::pin(client.probe_activity_message(
+            EditMessageText::html(1, 11, ACTIVITY_WORKING_HTML.into()),
+            2,
+            &cancel,
+            |_| {
+                dispatches.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        ));
+        let mut final_send =
+            Box::pin(client.send_message(SendMessage::html(2, None, "Useful final answer".into())));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut next_probe)
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut final_send)
+                .await
+                .is_err()
+        );
+        assert_eq!(dispatches.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            http_count.load(Ordering::SeqCst),
+            1,
+            "neither waiter may start HTTP before the server deadline"
+        );
+        // Elapse only the recorded limiter deadline to keep this a bounded test.
+        // All HTTP responses/receipts are real loopback IO, never fake-clock IO.
+        {
+            let mut state = client.outbound.state.lock().unwrap();
+            state.rate.next_global_at = Some(Instant::now());
+            state.rate.next_chat_at.insert(1, Instant::now());
+        }
+        client.outbound.changed.notify_waiters();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), next_probe)
+                .await
+                .unwrap(),
+            ActivityPresence::Present
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), final_send)
+                .await
+                .unwrap()
+                .unwrap()
+                .message_id,
+            12
+        );
+        assert_eq!(dispatches.load(Ordering::SeqCst), 1);
+        let calls = server.join().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(calls[0].0.contains("editMessageText"));
+        assert!(calls[1].0.contains("editMessageText"));
+        assert!(calls[2].0.contains("sendMessage"));
     }
 }
