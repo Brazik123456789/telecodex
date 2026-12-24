@@ -21,6 +21,9 @@ import tempfile
 import threading
 import time
 
+SECRET_QUESTION_MARKER = 'synthetic-private-question-marker'
+UNKNOWN_NOTICE = 'Не удалось подтвердить состояние запроса. Проверьте /status; пока не отправляйте его заново.'
+
 
 class Journey:
     def __init__(self, binary, mode):
@@ -30,6 +33,7 @@ class Journey:
         self.lock = threading.RLock()
         self.updates = collections.deque()
         self.rpc, self.messages, self.answers, self.errors = [], [], [], []
+        self.telegram_requests = []
         self.catalog_results = []
         self.sequence, self.message_id, self.thread_sequence = 0, 500, 0
         self.finished = threading.Event()
@@ -60,6 +64,7 @@ class Journey:
                 payload = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))) or b'{}')
                 method = self.path.rsplit('/', 1)[-1]
                 with owner.lock:
+                    owner.telegram_requests.append((method, payload))
                     fail_delivery = method == 'sendMessage' and owner.fail_question_prefix is not None and html.unescape(payload['text']).startswith(owner.fail_question_prefix)
                     if fail_delivery:
                         owner.fail_question_prefix = None
@@ -241,7 +246,7 @@ import_desktop_history=false
             event('turn/completed', {'turn': {'id': turn, 'status': status}})
             self.finished.set()
         def ask():
-            questions = [{'id': 'scope', 'header': 'Scope', 'question': ('Choose the scope' + (' 🌿<body>' * 1000 if self.mode == 'long' else '')),
+            questions = [{'id': 'scope', 'header': 'Scope', 'question': (SECRET_QUESTION_MARKER if self.mode == 'secret' else 'Choose the scope' + (' 🌿<body>' * 1000 if self.mode == 'long' else '')),
                 'isOther': True, 'isSecret': self.mode == 'secret', 'options': [{'label': 'Small', 'description': 'One increment'},
                                           {'label': 'Large', 'description': 'More work'}]},
                 {'id': 'notes', 'header': 'Notes', 'question': 'Any notes?', 'options': None}]
@@ -432,17 +437,33 @@ def scenario(binary, mode):
                 db.execute("CREATE TRIGGER fail_question_write BEFORE INSERT ON question_messages BEGIN SELECT RAISE(FAIL, 'synthetic store failure'); END")
         original = j.admit('/plan produce a small plan')
         if mode == 'unsupported':
-            j.wait(lambda: any('does not advertise plan mode' in m[1]['text'] for m in j.messages))
+            j.wait(lambda: any(UNKNOWN_NOTICE == html.unescape(m[1]['text']) for m in j.messages))
+            j.wait(lambda: j.row('SELECT status FROM incoming_updates WHERE update_id=?', (original,)) == [('undetermined',)])
+            assert j.row('SELECT execution_diagnostic FROM produced_outputs') == [('Native Codex does not advertise plan mode; this turn was not submitted',)]
             assert not any(m.get('method') == 'turn/start' for m in j.rpc)
             assert j.row('SELECT collaboration_mode FROM sessions') == [('plan',)]
             print(json.dumps({'scenario':mode,'no_native_turn_submitted':True}),flush=True); return
         if mode == 'secret':
-            j.wait(lambda: any('secret input' in m[1]['text'] for m in j.messages))
-            assert not j.controls(1) and not j.answers
-            print(json.dumps({'scenario':mode,'secret_not_rendered_in_plaintext':True}),flush=True); return
+            # The public notice deliberately masks native diagnostics and preserves
+            # execution uncertainty; the reason remains in the local journal.
+            j.wait(lambda: any(UNKNOWN_NOTICE == html.unescape(m[1]['text']) for m in j.messages))
+            j.wait(lambda: j.row('SELECT status FROM incoming_updates WHERE update_id=?', (original,)) == [('undetermined',)])
+            assert j.row('SELECT execution_diagnostic FROM produced_outputs') == [('unsupported native question: empty/duplicate ID or secret input',)]
+            assert not j.controls(1) and not j.controls(2) and not j.answers
+            with j.lock:
+                assert SECRET_QUESTION_MARKER not in json.dumps(j.telegram_requests, ensure_ascii=False)
+            assert len([r for r in j.rpc if r.get('method') == 'turn/start']) == 1
+            print(json.dumps({'scenario':mode,'secret_not_rendered_in_plaintext':True,'no_native_answer':True,'execution_undetermined':True}),flush=True); return
         if mode == 'wrong_receipt':
-            j.wait(lambda: any('delivery did not confirm' in m[1]['text'] for m in j.messages))
-            assert not j.answers
+            j.wait(lambda: any(UNKNOWN_NOTICE == html.unescape(m[1]['text']) for m in j.messages))
+            j.wait(lambda: j.row('SELECT status FROM incoming_updates WHERE update_id=?', (original,)) == [('undetermined',)])
+            assert j.row('SELECT execution_diagnostic FROM produced_outputs') == [('native question delivery did not confirm its Telegram topic',)]
+            assert not j.row('SELECT message_id FROM question_messages') and not j.answers
+            wrong = j.controls(1, topic=8)
+            assert wrong is not None
+            callback_id = j.admit(callback=j.button(wrong, ':0'), topic=8)
+            j.wait(lambda: j.row('SELECT status FROM incoming_updates WHERE update_id=?', (callback_id,)) == [('handled',)])
+            assert not j.answers and len([r for r in j.rpc if r.get('method') == 'turn/start']) == 1
             print(json.dumps({'scenario':mode,'unbound_controls_rejected':True}),flush=True); return
         if mode in ('initial_send_failure', 'initial_receipt_store_failure'):
             j.wait(lambda: any('Use /questions to reopen' in m[1]['text'] for m in j.messages))
