@@ -8,6 +8,7 @@ pub mod question_retention;
 pub mod questions;
 pub mod review_settings;
 pub mod shared_dialogs;
+pub(crate) mod shared_private;
 use std::{
     io,
     path::{Path, PathBuf},
@@ -81,6 +82,7 @@ impl Store {
         store.init_delivery_schema()?;
         store.init_group_schema()?;
         store.init_shared_dialog_schema()?;
+        store.init_shared_private_schema()?;
         store.init_owner_stop_schema()?;
         store.init_dialog_settings_schema()?;
         let stale_cutoff = stale_instance_cutoff();

@@ -12,6 +12,7 @@ mod limits;
 mod models;
 mod question_retention;
 mod render;
+mod shared_private;
 mod store;
 mod telegram;
 mod transcribe;
@@ -36,6 +37,7 @@ async fn main() -> Result<()> {
                 "group_material_protocols":[1], "group_material_default":0,
                 "group_control_protocols":[1], "group_control_default":0,
                 "shared_dialog_protocols":[1], "shared_dialog_default":0,
+                "shared_private_protocols":[1], "shared_private_default":0,
                 "dialog_control_protocols":[1], "dialog_control_default":0,
                 "turn_settings_snapshots":[1],
                 "review_settings_guard_protocols":[1], "review_settings_guard_default":0,

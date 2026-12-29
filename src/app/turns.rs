@@ -37,7 +37,42 @@ pub(super) async fn process_turn(
             bail!("late question dispatch held: binding, stop or uncertainty");
         }
     }
-    let mut session = resolve_session_codex_binding_from_history(&shared, session)?;
+    let private_output = crate::telegram::scoped_private_output();
+    let private_shared = private_output.is_some();
+    let (mut session, private_peer) = if let Some(output) = private_output {
+        let source_key = shared
+            .store
+            .private_source_key(&output.input.link_id, session.id)?;
+        let mut session = session;
+        let private_peer = source_key != session.key;
+        if private_peer {
+            let source = shared
+                .store
+                .get_session(source_key)?
+                .context("private source session missing")?;
+            anyhow::ensure!(
+                source.cwd == session.cwd && source.codex_thread_id == session.codex_thread_id,
+                "private source binding differs"
+            );
+            // Use the effective source profile even for links created by an earlier build.
+            // The local session ID and key still identify the requester and output address.
+            session.model = source.model;
+            session.reasoning_effort = source.reasoning_effort;
+            session.session_prompt = source.session_prompt;
+            session.sandbox_mode = source.sandbox_mode;
+            session.approval_policy = source.approval_policy;
+            session.search_mode = source.search_mode;
+            session.add_dirs = source.add_dirs;
+            session.service_tier = source.service_tier;
+            session.collaboration_mode = source.collaboration_mode;
+        }
+        (session, private_peer)
+    } else {
+        (
+            resolve_session_codex_binding_from_history(&shared, session)?,
+            false,
+        )
+    };
     let withdrawal = shared.store.owner_stop_note(session.id)?;
     if !shared.config.telegram.dialog_control_v1 && queued.review_settings_guard.is_none() {
         shared.store.set_session_busy(session.key, true)?;
@@ -124,10 +159,14 @@ pub(super) async fn process_turn(
             cancel.clone(),
         ))
     };
-    let limits_inline = cached_limits_for_turn(&shared, || {
-        find_latest_limits_snapshot(&default_codex_home())
-    })
-    .and_then(|snapshot| format_limits_inline(&snapshot));
+    let limits_inline = if private_peer {
+        None
+    } else {
+        cached_limits_for_turn(&shared, || {
+            find_latest_limits_snapshot(&default_codex_home())
+        })
+        .and_then(|snapshot| format_limits_inline(&snapshot))
+    };
     let turn_banner = turn_start_banner(limits_inline, &session);
     let thinking_text = "⏳";
     let placeholder_text = render_placeholder_html(thinking_text, turn_banner.as_deref());
@@ -223,6 +262,7 @@ pub(super) async fn process_turn(
         *steer_slot.lock().expect("steer mutex poisoned") = Some(ActiveTurnSteerHandle {
             activity,
             turn_id,
+            cancel: cancel.clone(),
             sender: steer_tx,
         });
     }
@@ -253,13 +293,14 @@ pub(super) async fn process_turn(
     let runner = shared
         .codex
         .clone()
-        .with_exact_existing_resume(catalog_bound);
+        .with_exact_existing_resume(catalog_bound || private_shared)
+        .with_private_revocation(private_peer);
     // A bounded ordered UI consumer owns delivery. Provider notifications never
     // await its HTTP calls or mutex. Authorization/question IO remains awaited.
     let (ui_tx, mut ui_rx) = mpsc::channel::<CodexEvent>(128);
     let ui_sink = sink.clone();
     let ui_shared = shared.clone();
-    let ui_task = tokio::spawn(async move {
+    let ui_task = crate::telegram::spawn_with_private_output(async move {
         while let Some(event) = ui_rx.recv().await {
             let mut current = ui_sink.lock().await;
             if let Err(error) = current.handle_event(event).await {
@@ -299,10 +340,30 @@ pub(super) async fn process_turn(
                                 }
                                 Ok(CodexEventOutcome::None)
                             }
-                            CodexEvent::TransportClosed=>{if let Err(error)=shared.store.record_owner_stop_quiesced(turn_id){tracing::warn!("stop quiescence journal unavailable: {error:#}");}Ok(CodexEventOutcome::None)}
+                            CodexEvent::TransportClosed=>{
+                                if let Err(error)=shared.store.record_owner_stop_quiesced(turn_id) {
+                                    tracing::warn!("stop quiescence journal unavailable: {error:#}");
+                                }
+                                if private_peer {
+                                    shared.store.record_private_quiescence(turn_id)?;
+                                }
+                                Ok(CodexEventOutcome::None)
+                            }
                             CodexEvent::BeforeProviderWrite{kind,thread_id,question_update_id:steer_update,request_id}=>{
                                 let update=if kind==crate::question_retention::DispatchKind::Start {question_update_id}else{steer_update};
-                                if cancel.is_cancelled() {bail!("native turn cancelled before provider write");}
+                                if private_peer && !crate::telegram::private_output_is_current()? {
+                                    if kind==crate::question_retention::DispatchKind::Start {
+                                        return Err(crate::store::shared_private::RevokedBeforeStart.into());
+                                    }
+                                    cancel.cancel();
+                                    return Ok(CodexEventOutcome::None);
+                                }
+                                if cancel.is_cancelled() {
+                                    if private_peer && kind==crate::question_retention::DispatchKind::Answers {
+                                        return Ok(CodexEventOutcome::None);
+                                    }
+                                    bail!("native turn cancelled before provider write");
+                                }
                                 super::question_retention::before_write(&shared,session_key,turn_id,&thread_id,kind,update,request_id.as_ref()).await?;
                                 if cancel.is_cancelled() {bail!("native turn cancelled before provider write");}
                                 Ok(CodexEventOutcome::None)
@@ -324,6 +385,9 @@ pub(super) async fn process_turn(
                                 Ok(CodexEventOutcome::None)
                             }
                             CodexEvent::ApprovalRequest(request) => {
+                                if private_shared {
+                                    return Ok(CodexEventOutcome::Approval(CodexApprovalDecision::Decline));
+                                }
                                 let _=ui_tx.try_send(CodexEvent::RuntimeState(crate::codex::RuntimeState::Waiting));
                                 let decision = request_telegram_approval(
                                     shared,
@@ -354,6 +418,9 @@ pub(super) async fn process_turn(
                                     closed,
                                 )
                                 .await?;
+                                if private_peer && !crate::telegram::private_output_is_current()? {
+                                    cancel.cancel();
+                                }
                                 Ok(CodexEventOutcome::UserInput(receiver))
                             }
                             CodexEvent::UserInputClosed(id) => {
@@ -433,6 +500,23 @@ pub(super) async fn process_turn(
         let _ = chat_action_task.await;
     }
     sink.lock().await.stop_activity().await;
+    let peer_revoked = private_peer && !crate::telegram::private_output_is_current()?;
+    if peer_revoked {
+        let no_start = run_result
+            .as_ref()
+            .is_err_and(|e| e.is::<crate::store::shared_private::RevokedBeforeStart>());
+        let result = shared
+            .store
+            .finish_revoked_private_turn(turn_id, &session, no_start);
+        shared.question_turn_changed.notify_waiters();
+        if retained_files
+            .as_ref()
+            .is_ok_and(|archive| archive.ensure_linked().is_ok())
+        {
+            return finish_turn_cleanup(&queued.request.attachments, &turn_workspace.root, result);
+        }
+        return result;
+    }
     let mut final_result = async {
         match run_result {
             Ok(summary) => {
@@ -745,6 +829,10 @@ fn notify_pre_codex_rate_limit(
     retry_after: u64,
     can_retry: bool,
 ) {
+    if crate::telegram::scoped_private_output().is_some() {
+        // A later generic retry button would not have a qualified initiating turn.
+        return;
+    }
     tokio::spawn(async move {
         let mut wait_seconds = retry_after.saturating_add(1);
         for attempt in 0..3 {
@@ -1765,7 +1853,7 @@ fn spawn_chat_action_task(
     thread_id: Option<i64>,
     cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    crate::telegram::spawn_with_private_output(async move {
         while !cancel.is_cancelled() {
             if let Err(error) = telegram
                 .send_chat_action(chat_id, thread_id, ChatAction::Typing)

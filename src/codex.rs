@@ -38,6 +38,7 @@ pub struct CodexRunner {
     binary: PathBuf,
     shared_app_server: bool,
     question_retention: bool,
+    private_revocable: bool,
     exact_existing_resume: bool,
 }
 pub struct RunSummary {
@@ -305,6 +306,7 @@ impl CodexRunner {
             binary,
             shared_app_server: false,
             question_retention: false,
+            private_revocable: false,
             exact_existing_resume: false,
         }
     }
@@ -314,6 +316,10 @@ impl CodexRunner {
     }
     pub fn with_exact_existing_resume(mut self, enabled: bool) -> Self {
         self.exact_existing_resume = enabled;
+        self
+    }
+    pub fn with_private_revocation(mut self, enabled: bool) -> Self {
+        self.private_revocable = enabled;
         self
     }
     pub fn with_question_retention(mut self, enabled: bool) -> Self {
@@ -637,7 +643,7 @@ where
         stderr_text: String::new(),
     };
     let _ = on_event(CodexEvent::ThreadStarted(thread_id.clone())).await?;
-    if question_retention {
+    if question_retention || runner.private_revocable {
         let _ = on_event(CodexEvent::BeforeProviderWrite {
             kind: crate::question_retention::DispatchKind::Start,
             thread_id: thread_id.clone(),
@@ -701,7 +707,10 @@ where
             if open_inputs.remove(&id).is_some() && !cancelled && !cancel.is_cancelled() {
                 match decision {
                     Ok(UserInputDecision::Answers(answers)) => {
-                        if question_retention {let _ = on_event(CodexEvent::BeforeProviderWrite{kind:crate::question_retention::DispatchKind::Answers,thread_id:thread_id.clone(),question_update_id:None,request_id:Some(id.clone())}).await?;}
+                        if question_retention || runner.private_revocable {
+                            let _ = on_event(CodexEvent::BeforeProviderWrite{kind:crate::question_retention::DispatchKind::Answers,thread_id:thread_id.clone(),question_update_id:None,request_id:Some(id.clone())}).await?;
+                            if runner.private_revocable && cancel.is_cancelled() { continue; }
+                        }
                         process.send_result(&id, serde_json::to_value(answers)?).await?;
                         submitted_inputs.insert(id);
                     }
