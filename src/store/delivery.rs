@@ -821,6 +821,10 @@ mod tests {
             Some("completed")
         );
         assert!(source.join("saved-output/answer").exists());
+        let outside_archive = outside.join("archive");
+        fs::create_dir(&outside_archive).unwrap();
+        let archive_canary = outside_archive.join("canary");
+        fs::write(&archive_canary, "private archive fixture").unwrap();
         let archive_parent = root.join("archive-parent");
         symlink(&outside, &archive_parent).unwrap();
         store
@@ -829,7 +833,7 @@ mod tests {
             .unwrap()
             .execute(
                 "UPDATE produced_outputs SET archive_path=?2,expires_at='2000' WHERE turn_id=?1",
-                params![turn, archive_parent.join("canary").to_string_lossy()],
+                params![turn, archive_parent.join("archive").to_string_lossy()],
             )
             .unwrap();
         assert!(store.expire_outputs().is_err());
@@ -837,6 +841,10 @@ mod tests {
         assert_eq!(
             fs::read_to_string(outside.join("canary")).unwrap(),
             "private fixture"
+        );
+        assert_eq!(
+            fs::read_to_string(&archive_canary).unwrap(),
+            "private archive fixture"
         );
         assert_eq!(
             store.turn_status(turn).unwrap().as_deref(),
