@@ -362,7 +362,8 @@ mod tests {
     #[test]
     fn directory_and_file_symlinks_are_never_followed() {
         let temporary = tempfile::tempdir().unwrap();
-        let root = temporary.path();
+        // The system temp path may use a symlink (for example, /var on macOS).
+        let root = temporary.path().canonicalize().unwrap();
         let outside = root.join("outside");
         fs::create_dir(&outside).unwrap();
         fs::write(outside.join("canary"), "private fixture").unwrap();
@@ -385,7 +386,7 @@ mod tests {
     #[test]
     fn pinned_descriptors_survive_parent_swap_without_read_write_or_expiry_escape() {
         let temporary = tempfile::tempdir().unwrap();
-        let root = temporary.path();
+        let root = temporary.path().canonicalize().unwrap();
         let parent = root.join("owned");
         let out = parent.join("out");
         let archive = parent.join("archive");

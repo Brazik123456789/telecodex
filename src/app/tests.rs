@@ -1811,9 +1811,10 @@ async fn upload_failure_preserves_completed_and_retained_files() {
         .unwrap();
 
     let attachment_dir = tempfile::tempdir().unwrap();
-    let attachment_path = attachment_dir.path().join("input.txt");
+    let root = attachment_dir.path().canonicalize().unwrap();
+    let attachment_path = root.join("input.txt");
     std::fs::write(&attachment_path, "payload").unwrap();
-    let turn_root = attachment_dir.path().join("turn-root");
+    let turn_root = root.join("turn-root");
     std::fs::create_dir_all(&turn_root).unwrap();
 
     let attachment = LocalAttachment {
@@ -1826,7 +1827,7 @@ async fn upload_failure_preserves_completed_and_retained_files() {
     let output = turn_root.join("out");
     std::fs::create_dir_all(&output).unwrap();
     std::fs::write(output.join("answer.txt"), "produced answer").unwrap();
-    let archive = attachment_dir.path().join("archive");
+    let archive = root.join("archive");
     store
         .register_output(turn_id, session.id, &archive)
         .unwrap();

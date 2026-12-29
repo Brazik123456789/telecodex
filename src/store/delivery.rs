@@ -500,8 +500,9 @@ mod tests {
     #[test]
     fn output_exact_receipt_and_unknown_survive_restart_scope_and_expiry_without_resubmit() {
         let dir = tempfile::tempdir().unwrap();
-        let defaults = defaults(dir.path());
-        let db = dir.path().join("db");
+        let root = dir.path().canonicalize().unwrap();
+        let defaults = defaults(&root);
+        let db = root.join("db");
         let store = Store::open(&db, &[100], &defaults).unwrap();
         let key = SessionKey::new(100, Some(7));
         let turn = start(&store, key, &defaults);
@@ -609,12 +610,13 @@ mod tests {
     #[test]
     fn output_files_are_hashed_retained_and_expire_without_changing_provider_status_or_history() {
         let dir = tempfile::tempdir().unwrap();
-        let defaults = defaults(dir.path());
-        let db = dir.path().join("db");
+        let root = dir.path().canonicalize().unwrap();
+        let defaults = defaults(&root);
+        let db = root.join("db");
         let store = Store::open(&db, &[100], &defaults).unwrap();
         let key = SessionKey::new(100, Some(7));
         let turn = start(&store, key, &defaults);
-        let out = dir.path().join("out");
+        let out = root.join("out");
         fs::create_dir(&out).unwrap();
         fs::write(out.join("answer.txt"), "produced").unwrap();
         #[cfg(unix)]
@@ -729,11 +731,12 @@ mod tests {
     #[test]
     fn file_quota_is_explicit_and_missing_review_identity_is_not_invented() {
         let dir = tempfile::tempdir().unwrap();
-        let defaults = defaults(dir.path());
-        let store = Store::open(&dir.path().join("db"), &[100], &defaults).unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let defaults = defaults(&root);
+        let store = Store::open(&root.join("db"), &[100], &defaults).unwrap();
         let key = SessionKey::new(100, Some(7));
         let turn = start(&store, key, &defaults);
-        let out = dir.path().join("out");
+        let out = root.join("out");
         fs::create_dir(&out).unwrap();
         fs::write(out.join("answer.txt"), "bounded").unwrap();
         fs::File::create(out.join("oversized.bin"))
@@ -794,10 +797,11 @@ mod tests {
     fn source_boundary_hold_preserves_completed_and_expiry_rejects_archive_parent_link() {
         use std::os::unix::fs::symlink;
         let dir = tempfile::tempdir().unwrap();
-        let defaults = defaults(dir.path());
-        let store = Store::open(&dir.path().join("db"), &[100], &defaults).unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let defaults = defaults(&root);
+        let store = Store::open(&root.join("db"), &[100], &defaults).unwrap();
         let turn = start(&store, SessionKey::new(100, Some(7)), &defaults);
-        let source = dir.path().join("source");
+        let source = root.join("source");
         let out = source.join("out");
         fs::create_dir_all(&out).unwrap();
         fs::write(out.join("answer"), "owned").unwrap();
@@ -805,7 +809,7 @@ mod tests {
         store
             .output_provider_terminal(turn, "thread", "turn", "completed")
             .unwrap();
-        let outside = dir.path().join("outside");
+        let outside = root.join("outside");
         fs::create_dir(&outside).unwrap();
         fs::write(outside.join("canary"), "private fixture").unwrap();
         fs::rename(&out, source.join("saved-output")).unwrap();
@@ -817,7 +821,11 @@ mod tests {
             Some("completed")
         );
         assert!(source.join("saved-output/answer").exists());
-        let archive_parent = dir.path().join("archive-parent");
+        let outside_archive = outside.join("archive");
+        fs::create_dir(&outside_archive).unwrap();
+        let archive_canary = outside_archive.join("canary");
+        fs::write(&archive_canary, "private archive fixture").unwrap();
+        let archive_parent = root.join("archive-parent");
         symlink(&outside, &archive_parent).unwrap();
         store
             .conn
@@ -825,7 +833,7 @@ mod tests {
             .unwrap()
             .execute(
                 "UPDATE produced_outputs SET archive_path=?2,expires_at='2000' WHERE turn_id=?1",
-                params![turn, archive_parent.join("canary").to_string_lossy()],
+                params![turn, archive_parent.join("archive").to_string_lossy()],
             )
             .unwrap();
         assert!(store.expire_outputs().is_err());
@@ -833,6 +841,10 @@ mod tests {
         assert_eq!(
             fs::read_to_string(outside.join("canary")).unwrap(),
             "private fixture"
+        );
+        assert_eq!(
+            fs::read_to_string(&archive_canary).unwrap(),
+            "private archive fixture"
         );
         assert_eq!(
             store.turn_status(turn).unwrap().as_deref(),
