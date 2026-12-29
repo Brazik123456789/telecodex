@@ -17,12 +17,30 @@ use tokio::sync::Notify;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
+#[derive(Clone)]
+pub(crate) struct PrivateOutputScope {
+    pub proof: crate::shared_private::Output,
+    pub current: Arc<dyn Fn() -> Result<bool> + Send + Sync>,
+}
+
 tokio::task_local! {
-    pub(crate) static SHARED_PRIVATE_OUTPUT: Option<crate::shared_private::Output>;
+    pub(crate) static SHARED_PRIVATE_OUTPUT: Option<PrivateOutputScope>;
 }
 
 pub(crate) fn scoped_private_output() -> Option<crate::shared_private::Output> {
-    SHARED_PRIVATE_OUTPUT.try_with(Clone::clone).ok().flatten()
+    SHARED_PRIVATE_OUTPUT
+        .try_with(|scope| scope.as_ref().map(|s| s.proof.clone()))
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn private_output_is_current() -> Result<bool> {
+    SHARED_PRIVATE_OUTPUT
+        .try_with(|scope| match scope {
+            Some(value) => (value.current)(),
+            None => Ok(true),
+        })
+        .unwrap_or(Ok(true))
 }
 
 pub(crate) fn spawn_with_private_output<F>(future: F) -> tokio::task::JoinHandle<F::Output>
@@ -30,7 +48,10 @@ where
     F: std::future::Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    tokio::spawn(SHARED_PRIVATE_OUTPUT.scope(scoped_private_output(), future))
+    match SHARED_PRIVATE_OUTPUT.try_with(Clone::clone).ok().flatten() {
+        Some(scope) => tokio::spawn(SHARED_PRIVATE_OUTPUT.scope(Some(scope), future)),
+        None => tokio::spawn(future),
+    }
 }
 
 fn private_payload<T: Serialize + ?Sized>(
@@ -52,6 +73,7 @@ fn private_payload<T: Serialize + ?Sized>(
     ) {
         return Ok(None);
     }
+    anyhow::ensure!(private_output_is_current()?, "private output grant revoked");
     let mut body = serde_json::to_value(payload)?;
     let key = proof.input.validate()?;
     let literal = if method == "brazikaiDeliveryReceipt" {
@@ -285,6 +307,7 @@ impl TelegramClient {
             );
         }
         self.outbound.wait(proof.chat_id).await;
+        anyhow::ensure!(private_output_is_current()?, "private output grant revoked");
         let url = format!("{}/bot{}/{}", self.api_base, self.token, proof.method);
         let result = async {
             let response = self

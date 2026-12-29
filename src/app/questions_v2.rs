@@ -186,6 +186,9 @@ pub(super) async fn begin(
 }
 
 async fn notice(shared: &AppShared, message: &Message, text: &str) -> Result<()> {
+    if !crate::telegram::private_output_is_current()? {
+        return Ok(());
+    }
     shared
         .telegram
         .send_message(SendMessage::html(

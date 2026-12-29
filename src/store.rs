@@ -8,7 +8,7 @@ pub mod question_retention;
 pub mod questions;
 pub mod review_settings;
 pub mod shared_dialogs;
-mod shared_private;
+pub(crate) mod shared_private;
 use std::{
     io,
     path::{Path, PathBuf},

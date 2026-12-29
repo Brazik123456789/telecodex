@@ -12,6 +12,11 @@ impl Store {
         if !fields.iter().any(|name| name == "terminal_status") {
             conn.execute_batch("ALTER TABLE owner_stop_intents ADD COLUMN terminal_status TEXT")?;
         }
+        if !fields.iter().any(|name| name == "expected_provider_turn") {
+            conn.execute_batch(
+                "ALTER TABLE owner_stop_intents ADD COLUMN expected_provider_turn TEXT",
+            )?;
+        }
         Ok(())
     }
     pub fn is_session_owner(&self, key: SessionKey, owner: i64) -> Result<bool> {
@@ -63,7 +68,7 @@ impl Store {
             matches!(status, "completed" | "failed" | "cancelled"),
             "known exact terminal required"
         );
-        self.conn.lock().expect("store mutex poisoned").execute("UPDATE owner_stop_intents SET provider_turn=?3,terminal_at=?4,terminal_status=?5 WHERE turn_id=?1 AND thread=?2 AND provider_turn IS NULL",params![local,thread,turn,now_string(),status])?;
+        self.conn.lock().expect("store mutex poisoned").execute("UPDATE owner_stop_intents SET provider_turn=?3,terminal_at=?4,terminal_status=?5 WHERE turn_id=?1 AND thread=?2 AND provider_turn IS NULL AND (expected_provider_turn IS NULL OR expected_provider_turn=?3)",params![local,thread,turn,now_string(),status])?;
         Ok(())
     }
     pub fn record_owner_stop_quiesced(&self, local: i64) -> Result<()> {

@@ -114,6 +114,7 @@ struct SessionWorkerHandle {
 struct ActiveTurnSteerHandle {
     activity: Option<activity::ActivityHandle>,
     turn_id: i64,
+    cancel: CancellationToken,
     sender: mpsc::UnboundedSender<CodexSteerRequest>,
 }
 
@@ -2304,7 +2305,7 @@ impl App {
                     )?;
                     crate::telegram::SHARED_PRIVATE_OUTPUT
                         .scope(
-                            proof,
+                            proof.map(|proof| shared.private_output_scope(proof)),
                             process_turn(shared.clone(), cancel.clone(), steer.clone(), turn),
                         )
                         .await
@@ -2312,6 +2313,7 @@ impl App {
                 .await;
                 if result.as_ref().is_err_and(|error| {
                     error.is::<crate::store::review_settings::RejectedBeforeStart>()
+                        || error.is::<crate::store::shared_private::RevokedBeforeStart>()
                 }) {
                     // Its transaction already wrote the exact handled/no-turn receipt and
                     // released only its own active claim. Generic finalizers mean UNKNOWN.

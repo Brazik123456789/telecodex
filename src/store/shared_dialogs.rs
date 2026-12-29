@@ -240,13 +240,19 @@ impl Store {
             )
             .optional()?
             .flatten();
-        tx.execute("UPDATE shared_dialog_claims SET state=CASE WHEN ?2 AND (SELECT status FROM incoming_updates u WHERE u.update_id=shared_dialog_claims.update_id)='settled' THEN 'settled' ELSE 'unknown' END WHERE update_id=?1 OR (?3 IS NOT NULL AND update_id IN(SELECT update_id FROM incoming_updates WHERE turn_id=?3))",params![update,success,turn])?;
+        let success = if let Some(local) = turn {
+            Self::reconcile_revoked_private_terminal(&tx, update, local, &self.instance_id)?
+                || success
+        } else {
+            success
+        };
+        tx.execute("UPDATE shared_dialog_claims SET state=CASE WHEN ?2 AND EXISTS(SELECT 1 FROM incoming_updates u WHERE u.update_id=shared_dialog_claims.update_id AND (u.status='settled' OR (u.status='handled' AND EXISTS(SELECT 1 FROM shared_private_links p JOIN shared_dialog_links l USING(link_id) WHERE p.link_id=shared_dialog_claims.link_id AND p.revoked=1 AND l.target_session_id=shared_dialog_claims.session_id)))) THEN 'settled' ELSE 'unknown' END WHERE update_id=?1 OR (?3 IS NOT NULL AND update_id IN(SELECT update_id FROM incoming_updates WHERE turn_id=?3))",params![update,success,turn])?;
         Self::refresh_shared_lanes(&tx)?;
         tx.commit()?;
         Ok(())
     }
 
-    fn refresh_shared_lanes(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    pub(super) fn refresh_shared_lanes(tx: &rusqlite::Transaction<'_>) -> Result<()> {
         tx.execute("UPDATE shared_dialog_links SET lane_state='unknown' WHERE EXISTS(SELECT 1 FROM shared_dialog_claims c WHERE c.link_id=shared_dialog_links.link_id AND c.state='unknown')",[])?;
         tx.execute("UPDATE shared_dialog_links SET lane_state='unknown' WHERE EXISTS(SELECT 1 FROM owner_stop_intents o WHERE o.session_id IN(source_session_id,target_session_id) AND (o.provider_turn IS NULL OR o.quiesced_at IS NULL)) AND NOT EXISTS(SELECT 1 FROM shared_dialog_claims c WHERE c.link_id=shared_dialog_links.link_id AND c.state='active')",[])?;
         tx.execute("UPDATE shared_dialog_links SET lane_session_id=NULL,lane_state='idle' WHERE lane_state!='unknown' AND NOT EXISTS(SELECT 1 FROM shared_dialog_claims c WHERE c.link_id=shared_dialog_links.link_id AND c.state!='settled') AND NOT EXISTS(SELECT 1 FROM question_sets_v2 q JOIN question_items_v2 i ON i.token=q.token WHERE q.session_id IN(source_session_id,target_session_id) AND q.revoked=0 AND i.answer IS NULL)",[])?;

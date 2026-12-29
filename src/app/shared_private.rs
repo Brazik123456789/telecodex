@@ -3,6 +3,20 @@ use super::*;
 use crate::shared_private::Output;
 use serde_json::json;
 
+impl AppShared {
+    pub(super) fn private_output_scope(
+        self: &Arc<Self>,
+        proof: Output,
+    ) -> crate::telegram::PrivateOutputScope {
+        let shared = self.clone();
+        let input = proof.input.clone();
+        crate::telegram::PrivateOutputScope {
+            proof,
+            current: Arc::new(move || shared.store.private_output_allowed(&input)),
+        }
+    }
+}
+
 impl App {
     pub(super) async fn process_shared_private_control(
         &self,
@@ -99,7 +113,23 @@ impl App {
             "accountId":c.account_id,"kind":c.kind,"linkId":c.link_id
         });
         match result {
-            Ok(receipt) => response["result"] = receipt,
+            Ok((receipt, stop)) => {
+                if let Some(stop) = stop {
+                    let workers = self.workers.lock().await;
+                    if let Some(worker) = workers.get(&stop.key) {
+                        if let Some(active) = worker
+                            .steer
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .filter(|turn| turn.turn_id == stop.turn_id)
+                        {
+                            active.cancel.cancel();
+                        }
+                    }
+                }
+                response["result"] = receipt;
+            }
             Err(_) => response["error"] = json!({"code":"SHARED_PRIVATE_UNAVAILABLE"}),
         }
         self.shared.telegram.shared_private_result(&response).await
@@ -204,7 +234,7 @@ impl App {
             update_seq: update.update_id,
         };
         crate::telegram::SHARED_PRIVATE_OUTPUT
-            .scope(Some(proof), async {
+            .scope(Some(self.shared.private_output_scope(proof)), async {
                 if !self.admit_shared_task(key, actor.id).await? {
                     return Ok(());
                 }

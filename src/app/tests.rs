@@ -363,6 +363,7 @@ async fn sends_plain_text_to_the_active_turn() {
             steer: Arc::new(StdMutex::new(Some(ActiveTurnSteerHandle {
                 activity: None,
                 turn_id: 17,
+                cancel: CancellationToken::new(),
                 sender: steer_tx,
             }))),
         },
@@ -395,6 +396,7 @@ async fn falls_back_when_the_active_turn_rejects_steering() {
             steer: Arc::new(StdMutex::new(Some(ActiveTurnSteerHandle {
                 activity: None,
                 turn_id: 17,
+                cancel: CancellationToken::new(),
                 sender: steer_tx,
             }))),
         },
@@ -431,6 +433,7 @@ async fn closed_terminal_inbox_allows_fallback_while_active_handle_still_exists(
             steer: Arc::new(StdMutex::new(Some(ActiveTurnSteerHandle {
                 activity: None,
                 turn_id: 17,
+                cancel: CancellationToken::new(),
                 sender: steer_tx,
             }))),
         },
@@ -469,6 +472,7 @@ async fn keeps_steering_pending_past_the_previous_timeout() {
             steer: Arc::new(StdMutex::new(Some(ActiveTurnSteerHandle {
                 activity: None,
                 turn_id: 17,
+                cancel: CancellationToken::new(),
                 sender: steer_tx,
             }))),
         },

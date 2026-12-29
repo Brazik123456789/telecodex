@@ -206,6 +206,14 @@ impl Store {
             |r| r.get(0),
         )?;
         if revoked {
+            let session_id = tx.query_row(
+                "SELECT session_id FROM question_sets_v2 WHERE token=?1",
+                [&set.token],
+                |r| r.get(0),
+            )?;
+            if Self::private_target_revoked(&tx, session_id)? {
+                return Ok(false);
+            }
             return Err(anyhow!("question set was revoked"));
         }
         tx.execute("UPDATE question_items_v2 SET answer=?3,revision=revision+1 WHERE token=?1 AND question_index=?2",params![set.token,index as i64,value])?;

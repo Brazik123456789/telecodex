@@ -45,6 +45,13 @@ def done():
           'item': {'type': 'agentMessage', 'id': 'final', 'phase': 'final_answer', 'text': 'final/' + label}}})
     send({'method': 'turn/completed', 'params': {'threadId': thread, 'turn': {'id': turn, 'status': 'completed'}}})
 
+def finish_interrupted():
+    while not (root / 'release-revocation').exists():
+        time.sleep(.015)
+    send({'method': 'item/completed', 'params': {'threadId': thread, 'turnId': turn,
+          'item': {'type': 'agentMessage', 'id': 'post-revoke', 'phase': 'final_answer', 'text': 'revoked peer final'}}})
+    send({'method': 'turn/completed', 'params': {'threadId': thread, 'turn': {'id': turn, 'status': 'interrupted'}}})
+
 def wait_for_release():
     while not (root / 'release-owner').exists():
         time.sleep(.015)
@@ -82,12 +89,22 @@ for line in sys.stdin:
             context = params['additionalContext']['telecodex_delivery']['value']
             directory = re.search(r'directory:\n([^\n]+/out)\n', context).group(1)
             (pathlib.Path(directory) / 'peer-output.txt').write_text('peer fixture file\n')
+        if label in ('peer', 'peer-revoke', 'peer-unknown', 'source-revoke'):
             send({'id': 'private-question', 'method': 'item/tool/requestUserInput', 'params': {
                 'threadId': thread, 'turnId': turn, 'itemId': 'private-item', 'isBlocking': True,
-                'questions': [{'id': 'first', 'header': 'Fixture', 'question': 'private peer question',
+                'questions': [{'id': 'first', 'header': 'Fixture', 'question': 'private question ' + label,
                                'options': [{'label': 'Yes', 'description': 'Confirm the synthetic answer'}]}]}})
         else:
             done()
+    elif method == 'turn/interrupt':
+        assert params == {'threadId': thread, 'turnId': turn}
+        if label == 'peer-unknown':
+            os._exit(0)
+        assert label == 'peer-revoke'
+        send({'id': rid, 'result': {}})
+        send({'method': 'turn/completed', 'params': {'threadId': thread,
+              'turn': {'id': 'wrong-provider-turn', 'status': 'interrupted'}}})
+        threading.Thread(target=finish_interrupted, daemon=True).start()
     elif method is None and rid == 'private-question':
         assert request['result']['answers'] == {'first': {'answers': ['Yes']}}
         send({'method': 'serverRequest/resolved', 'params': {'threadId': thread, 'turnId': turn,
@@ -98,7 +115,7 @@ for line in sys.stdin:
 '''
 
 
-def run(binary):
+def run(binary, revoke_mode):
     with tempfile.TemporaryDirectory(prefix='native-shared-private-') as name:
         root = pathlib.Path(name).resolve()
         db_path = root / 'state.sqlite'
@@ -111,6 +128,7 @@ def run(binary):
         origins, violations, ownership = {}, [], {}
         lock = threading.Lock()
         lost = set()
+        retired = threading.Event()
         worker = {'workerId': 'fixture-worker', 'accountId': 'fixture-codex-account'}
 
         def query(sql, params=()):
@@ -162,6 +180,8 @@ def run(binary):
                         lost.remove(nonce)
                         status = 503
                     else:
+                        if payload.get('kind') == 'revoke' and payload.get('result', {}).get('status') == 'revoked':
+                            retired.set()
                         responses[nonce] = payload
                 elif method in ('sendMessage', 'sendMessageDraft', 'editMessageText', 'sendChatAction',
                                 'sendDocument', 'deleteMessage', 'answerCallbackQuery'):
@@ -169,6 +189,8 @@ def run(binary):
                         chat = payload.get('chat_id')
                         topic = payload.get('message_thread_id') or 0
                         proof = payload.get('brazikai_shared_private_output')
+                        if retired.is_set() and (chat == 200 or (proof and proof['actorId'] == 200)):
+                            violations.append((method, payload))
                         if origins and (proof is not None or chat in (100, 200) or method == 'answerCallbackQuery'):
                             original = origins.get(proof.get('updateSeq')) if proof else None
                             if not proof or proof != original or (chat is not None and chat != proof['actorId']):
@@ -396,10 +418,58 @@ import_desktop_history=false
             stop()
             start()
             assert control('status')['result'] == receipt
+            side = 'source' if revoke_mode == 'source' else 'target'
+            label = 'source-revoke' if revoke_mode == 'source' else ('peer-unknown' if revoke_mode == 'unknown' else 'peer-revoke')
+            last_turn = typed(label, side, True)
+            q_payload, q_message = wait(lambda: next(((p, r) for _, p, r in sent
+                if p.get('brazikai_question') and 'private question ' + label in p.get('text', '')), None))
+            wait(lambda: query("SELECT delivery FROM question_items_v2 ORDER BY rowid DESC LIMIT 1") == [('received',)])
+            option = q_payload['reply_markup']['inline_keyboard'][0][0]['callback_data']
+            def answer_for(actor, callback_id):
+                return {'callback_query': {'id': callback_id, 'data': option, 'message': q_message,
+                             'from': message('', actor)['from']}, 'brazikai_shared_private_input': proof(side)}
+
             revoked = control('revoke')['result']
             assert revoked == {**receipt, 'status': 'revoked'}
             assert control('link', before_link)['result'] == revoked
+            assert control('revoke')['result'] == revoked
             complete(typed('revoked peer', 'target'))
+            if revoke_mode == 'source':
+                assert not requests('turn/interrupt')
+                assert query('SELECT revoked FROM question_sets_v2 ORDER BY rowid DESC LIMIT 1') == [(0,)]
+                submit(answer_for(100, 'source-answer-after-revoke'), True)
+                complete(last_turn, 'settled')
+            else:
+                interrupts = wait(lambda: requests('turn/interrupt'))
+                assert [r['params'] for r in interrupts] == [{'threadId': thread, 'turnId': 'turn-' + label}]
+                assert query('SELECT revoked FROM question_sets_v2 ORDER BY rowid DESC LIMIT 1') == [(1,)]
+                # Race a valid same-actor response against cancellation while
+                # the provider has received the interrupt but has no terminal fact.
+                late = submit(answer_for(200, 'peer-answer-during-revoke'))
+                complete(late)
+                assert not any(p.get('callback_query_id') == 'peer-answer-during-revoke' for _, p, _ in sent)
+                assert not query('SELECT 1 FROM question_answer_receipts_v2 WHERE update_id=?', (late,))
+                complete(typed('owner before terminal', 'source'))
+                assert len(starts()) == 4
+                if revoke_mode == 'unknown':
+                    complete(last_turn, 'undetermined')
+                    wait(lambda: query('SELECT lane_state FROM shared_dialog_links') == [('unknown',)])
+                    stop()
+                    start()
+                    assert control('revoke')['result'] == revoked
+                    complete(typed('owner held after restart', 'source'))
+                    assert len(starts()) == 4 and len(requests('turn/interrupt')) == 1
+                    assert not violations, violations
+                    print('shared-private native IO PASS (lost interrupt ACK, durable revoke, UNKNOWN after restart)')
+                    return
+                assert query('SELECT lane_state FROM shared_dialog_links') == [('busy',)]
+                assert query('SELECT terminal_status FROM owner_stop_intents') == [(None,)]
+                (root / 'release-revocation').touch()
+                complete(last_turn, 'settled')
+                assert query('SELECT terminal_status FROM owner_stop_intents') == [('cancelled',)]
+                assert len(requests('turn/interrupt')) == 1
+                assert not any('revoked peer final' in (p.get('text') or '') for _, p, _ in sent)
+            wait(lambda: query('SELECT lane_state FROM shared_dialog_links') == [('idle',)])
             complete(typed('owner after revoke', 'source', True), 'settled')
             complete(typed('lost-ack', 'source', True), 'undetermined')
             wait(lambda: query('SELECT lane_state FROM shared_dialog_links') == [('unknown',)])
@@ -408,9 +478,9 @@ import_desktop_history=false
             assert control('status')['result'] == revoked
             complete(typed('owner held after restart', 'source'))
             assert not violations, violations
-            assert len(starts()) == 5
+            assert len(starts()) == 6
             assert all(r['params']['threadId'] == thread for r in starts())
-            print('shared-private native IO PASS (profile parity, two topics, signed material, question, file, revoke, UNKNOWN, restart)')
+            print('shared-private native IO PASS (profile parity, Q2, file, revoke ' + revoke_mode + ', UNKNOWN, restart)')
         finally:
             if process:
                 stop()
@@ -419,4 +489,5 @@ import_desktop_history=false
 
 
 if __name__ == '__main__':
-    run(str(pathlib.Path(sys.argv[1]).resolve()))
+    for mode in sys.argv[2:] or ['peer', 'source', 'unknown']:
+        run(str(pathlib.Path(sys.argv[1]).resolve()), mode)
