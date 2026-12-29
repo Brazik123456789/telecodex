@@ -337,12 +337,18 @@ import_desktop_history=false
             q_payload, q_message = question
             assert q_payload['brazikai_question']['owner_user_id'] == 200
             wait(lambda: query("SELECT delivery FROM question_items_v2") == [('received',)])
-            data = q_payload['reply_markup']['inline_keyboard'][0][0]['callback_data']
+            keyboard = q_payload['reply_markup']['inline_keyboard']
+            assert all(not button['callback_data'].endswith(':cancel') for row in keyboard for button in row)
+            data = keyboard[0][0]['callback_data']
             bad_callback = {'id': 'wrong-question', 'data': data, 'message': q_message,
                             'from': message('', 200, 7, 900)['from']}
             complete(submit({'callback_query': bad_callback, 'brazikai_shared_private_input': proof('target')}))
             assert not [p for method, p, _ in sent if method == 'answerCallbackQuery']
             callback = {**bad_callback, 'id': 'peer-question', 'from': message('', 200, 7)['from']}
+            forged_cancel = {**callback, 'id': 'forged-cancel', 'data': data.rsplit(':', 1)[0] + ':cancel'}
+            complete(submit({'callback_query': forged_cancel, 'brazikai_shared_private_input': proof('target')}))
+            assert not [p for method, p, _ in sent if method == 'answerCallbackQuery']
+            assert query('SELECT status FROM turns ORDER BY id DESC LIMIT 1') == [('running',)]
             answer = submit({'callback_query': callback, 'brazikai_shared_private_input': proof('target')}, True)
             complete(peer, 'settled')
             wait(lambda: query('SELECT state FROM shared_dialog_claims WHERE update_id=?', (peer,)) == [('settled',)],

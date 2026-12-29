@@ -171,16 +171,25 @@ impl App {
                 return Ok(());
             };
             let prefix = format!("q2:{token}:{index}:");
-            if !callback
+            let Some(option) = callback
                 .data
                 .as_deref()
-                .is_some_and(|data| data.starts_with(&prefix))
-                || !self
-                    .shared
-                    .store
-                    .question_set(&token)?
-                    .is_some_and(|set| set.owner == actor.id && !set.revoked)
-            {
+                .and_then(|data| data.strip_prefix(&prefix))
+                .and_then(|option| option.parse::<usize>().ok())
+            else {
+                return Ok(());
+            };
+            let is_current_option = self.shared.store.question_set(&token)?.is_some_and(|set| {
+                set.owner == actor.id
+                    && !set.revoked
+                    && set
+                        .request
+                        .questions
+                        .get(index)
+                        .and_then(|question| question.options.as_ref())
+                        .is_some_and(|options| option < options.len())
+            });
+            if !is_current_option {
                 return Ok(());
             }
         } else if prepared.is_none()

@@ -10,7 +10,7 @@ pub(super) struct Pending {
     responder: oneshot::Sender<UserInputDecision>,
 }
 
-fn render(set: &QuestionSet, index: usize) -> Result<SendMessage> {
+fn render(set: &QuestionSet, index: usize, allow_cancel: bool) -> Result<SendMessage> {
     let q = &set.request.questions[index];
     let escape = |text: &str| html_escape::encode_safe(text).to_string();
     let mut plain = format!(
@@ -47,24 +47,29 @@ fn render(set: &QuestionSet, index: usize) -> Result<SendMessage> {
     if plain.encode_utf16().count() > 4096 {
         bail!("question exceeds one canonical Telegram message; full source retained");
     }
-    rows.push(vec![InlineKeyboardButton {
-        text: "Отменить работу".into(),
-        callback_data: Some(format!("q2:{}:{index}:cancel", set.token)),
-        url: None,
-    }]);
+    if allow_cancel {
+        rows.push(vec![InlineKeyboardButton {
+            text: "Отменить работу".into(),
+            callback_data: Some(format!("q2:{}:{index}:cancel", set.token)),
+            url: None,
+        }]);
+    }
     let mut message = SendMessage::html(
         set.key.chat_id,
         Some(set.key.thread_id).filter(|id| *id != 0),
         text,
     );
-    message.reply_markup = Some(InlineKeyboardMarkup {
-        inline_keyboard: rows,
-    });
+    if !rows.is_empty() {
+        message.reply_markup = Some(InlineKeyboardMarkup {
+            inline_keyboard: rows,
+        });
+    }
     Ok(message)
 }
 
 async fn display(shared: &AppShared, set: &QuestionSet) -> Result<()> {
     let mut first_error = None;
+    let allow_cancel = crate::telegram::scoped_private_output().is_none();
     for item in &set.items {
         let index = item.index;
         if shared
@@ -75,7 +80,7 @@ async fn display(shared: &AppShared, set: &QuestionSet) -> Result<()> {
             break;
         }
         // Rendering is validated before claiming any external operation.
-        let mut outgoing = match render(set, index) {
+        let mut outgoing = match render(set, index, allow_cancel) {
             Ok(v) => v,
             Err(e) => {
                 first_error.get_or_insert(e);
@@ -706,7 +711,7 @@ mod tests {
     #[test]
     fn canonical_question_has_supported_html_and_one_exact_identity() {
         let set = sample();
-        let message = render(&set, 0).unwrap();
+        let message = render(&set, 0, true).unwrap();
         assert!(
             message
                 .text
@@ -727,7 +732,7 @@ mod tests {
     fn oversized_question_is_retained_without_splitting_its_identity() {
         let mut set = sample();
         set.request.questions[0].question = "🌿".repeat(4096);
-        assert!(render(&set, 0).is_err());
+        assert!(render(&set, 0, true).is_err());
         assert_eq!(
             set.request.questions[0].question.encode_utf16().count(),
             8192
