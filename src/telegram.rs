@@ -17,6 +17,72 @@ use tokio::sync::Notify;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
 
+tokio::task_local! {
+    pub(crate) static SHARED_PRIVATE_OUTPUT: Option<crate::shared_private::Output>;
+}
+
+pub(crate) fn scoped_private_output() -> Option<crate::shared_private::Output> {
+    SHARED_PRIVATE_OUTPUT.try_with(Clone::clone).ok().flatten()
+}
+
+pub(crate) fn spawn_with_private_output<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    tokio::spawn(SHARED_PRIVATE_OUTPUT.scope(scoped_private_output(), future))
+}
+
+fn private_payload<T: Serialize + ?Sized>(
+    method: &str,
+    payload: &T,
+) -> Result<Option<serde_json::Value>> {
+    let Some(proof) = scoped_private_output() else {
+        return Ok(None);
+    };
+    if !matches!(
+        method,
+        "sendMessage"
+            | "sendMessageDraft"
+            | "sendChatAction"
+            | "editMessageText"
+            | "deleteMessage"
+            | "answerCallbackQuery"
+            | "brazikaiDeliveryReceipt"
+    ) {
+        return Ok(None);
+    }
+    let mut body = serde_json::to_value(payload)?;
+    let key = proof.input.validate()?;
+    let literal = if method == "brazikaiDeliveryReceipt" {
+        &body["brazikai_delivery"]
+    } else {
+        &body
+    };
+    if method != "answerCallbackQuery" {
+        anyhow::ensure!(
+            literal["chat_id"].as_i64() == Some(key.chat_id),
+            "private output chat mismatch"
+        );
+    }
+    if matches!(
+        method,
+        "sendMessage" | "sendMessageDraft" | "sendChatAction" | "brazikaiDeliveryReceipt"
+    ) {
+        anyhow::ensure!(
+            literal["message_thread_id"].as_i64().unwrap_or(0) == key.thread_id,
+            "private output topic mismatch"
+        );
+    }
+    body.as_object_mut()
+        .context("private output payload is not object")?
+        .insert(
+            "brazikai_shared_private_output".into(),
+            serde_json::to_value(proof)?,
+        );
+    Ok(Some(body))
+}
+
 #[derive(Clone)]
 pub struct TelegramClient {
     http: reqwest::Client,
@@ -207,6 +273,17 @@ impl TelegramClient {
             );
             form = form.text("brazikai_delivery", serde_json::to_string(proof)?);
         }
+        if let Some(output) = scoped_private_output() {
+            let key = output.input.validate()?;
+            anyhow::ensure!(
+                key.chat_id == proof.chat_id && key.thread_id == proof.message_thread_id,
+                "private upload address mismatch"
+            );
+            form = form.text(
+                "brazikai_shared_private_output",
+                serde_json::to_string(&output)?,
+            );
+        }
         self.outbound.wait(proof.chat_id).await;
         let url = format!("{}/bot{}/{}", self.api_base, self.token, proof.method);
         let result = async {
@@ -351,6 +428,17 @@ impl TelegramClient {
     pub async fn dialog_result(&self, response: &serde_json::Value) -> Result<()> {
         let accepted: bool = self.post("brazikaiDialogResult", Some(response)).await?;
         anyhow::ensure!(accepted, "broker rejected dialog result");
+        Ok(())
+    }
+
+    pub async fn shared_private_result(&self, response: &serde_json::Value) -> Result<()> {
+        let accepted: bool = self
+            .post("brazikaiSharedPrivateResult", Some(response))
+            .await?;
+        anyhow::ensure!(
+            accepted,
+            "broker did not acknowledge private control result"
+        );
         Ok(())
     }
 
@@ -735,13 +823,21 @@ impl TelegramClient {
         {
             return ActivityPresence::Unknown;
         }
+        let payload = match private_payload("editMessageText", &request) {
+            Ok(Some(payload)) => payload,
+            Ok(None) => match serde_json::to_value(&request) {
+                Ok(payload) => payload,
+                Err(_) => return ActivityPresence::Unknown,
+            },
+            Err(_) => return ActivityPresence::Unknown,
+        };
         let response = self
             .http
             .post(format!(
                 "{}/bot{}/editMessageText",
                 self.api_base, self.token
             ))
-            .json(&request)
+            .json(&payload)
             .timeout(ACTIVITY_HTTP_DEADLINE)
             .send()
             .await;
@@ -937,7 +1033,10 @@ impl TelegramClient {
         let url = format!("{}/bot{}/{}", self.api_base, self.token, method);
         let mut request = self.http.post(url);
         if let Some(payload) = payload {
-            request = request.json(payload);
+            request = match private_payload(method, payload)? {
+                Some(scoped) => request.json(&scoped),
+                None => request.json(payload),
+            };
         }
         request = request.timeout(timeout);
 
@@ -1284,6 +1383,10 @@ struct ResponseParameters {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Update {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brazikai_shared_private_control: Option<crate::shared_private::Control>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brazikai_shared_private_input: Option<crate::shared_private::Input>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brazikai_group_input: Option<crate::group::Input>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brazikai_group_control: Option<crate::group::Control>,
@@ -1352,6 +1455,14 @@ pub struct ReviewSettingsGuard {
 }
 
 impl Update {
+    pub fn has_other_shared_private_route(&self) -> bool {
+        self.brazikai_group_input.is_some()
+            || self.brazikai_group_control.is_some()
+            || self.brazikai_dialog_control.is_some()
+            || self.brazikai_conversation_control.is_some()
+            || self.brazikai_ui_publication.is_some()
+    }
+
     /// This marker is routing eligibility only. The broker shim must authenticate the
     /// signed material and exact native receipt before expanding it or writing upstream.
     pub fn prepared_material_steer_prompt(&self, trusted: bool, enabled: bool) -> Option<String> {

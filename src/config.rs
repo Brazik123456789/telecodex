@@ -69,6 +69,7 @@ pub struct TelegramConfig {
     pub group_material_v1: bool,
     #[serde(default)]
     pub group_control_v1: bool,
+    pub shared_private_identity: Option<crate::shared_private::Identity>,
     /// Typed member controls and immutable effective turn settings; opt-in.
     #[serde(default)]
     pub dialog_control_v1: bool,
@@ -301,6 +302,12 @@ impl TelegramConfig {
                 .any(|p| !p.is_absolute())
         {
             bail!("conversation catalog source cwd aliases must be at most 16 absolute paths");
+        }
+        if let Some(identity) = &self.shared_private_identity {
+            identity.validate()?;
+            if !self.trusted_broker || !self.questions_v2 {
+                bail!("shared private protocol requires a trusted broker and questions_v2");
+            }
         }
         if self.dialog_control_v1 && (!self.trusted_broker || !self.group_control_v1) {
             bail!("dialog_control_v1 requires trusted group-control broker");

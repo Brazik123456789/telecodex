@@ -31,6 +31,7 @@ mod question_retention;
 mod questions;
 mod questions_v2;
 mod rename;
+mod shared_private;
 mod support;
 mod titles;
 mod turns;
@@ -441,6 +442,12 @@ impl App {
     }
 
     async fn process_update(&self, update: crate::telegram::Update) -> Result<()> {
+        if update.brazikai_shared_private_control.is_some() {
+            return self.process_shared_private_control(&update).await;
+        }
+        if update.brazikai_shared_private_input.is_some() {
+            return self.process_shared_private_input(update).await;
+        }
         // Check before every typed route: a mixed group input must not strip the
         // review guard and enter an ordinary material/steer path.
         if let Err(error) = update.validate_review_settings_guard(
@@ -578,6 +585,10 @@ impl App {
             return Ok(());
         };
 
+        let key = SessionKey::new(message.chat.id, message.message_thread_id);
+        if key.chat_id > 0 && self.shared.store.private_shared_scope(key)? {
+            return Ok(());
+        }
         if let Some(edit) = &message.forum_topic_edited {
             if let Some(title) = &edit.name {
                 self.rename_session(&user, &message, title, false).await?;
@@ -724,6 +735,10 @@ impl App {
         let Some(user) = user.filter(|user| user.allowed) else {
             return Ok(());
         };
+        let key = SessionKey::new(message.chat.id, message.message_thread_id);
+        if key.chat_id > 0 && self.shared.store.private_shared_scope(key)? {
+            return Ok(());
+        }
         self.shared
             .telegram
             .answer_callback_query(&callback.id)
@@ -2101,8 +2116,15 @@ impl App {
             return Ok(true);
         };
         let state = self.shared.store.claim_shared_input(key, author, update)?;
+        if state == "denied" {
+            return Ok(false);
+        }
         if matches!(state, "accepted" | "unlinked") {
             return Ok(true);
+        }
+        if crate::telegram::scoped_private_output().is_some() {
+            // Only a durable claim grants a scoped HTTP response. The broker owns queueing notices.
+            return Ok(false);
         }
         self.send_status(key.chat_id,Some(key.thread_id).filter(|v|*v!=0),if state=="unknown" {"Исход предыдущей задачи неизвестен. Диалог удерживается до сверки; автоматического повтора не будет."} else {"Диалог занят задачей из другого входа. Дождитесь её завершения и отправьте запрос снова."}).await?;
         Ok(false)
@@ -2274,8 +2296,20 @@ impl App {
         tokio::spawn(async move {
             while let Some(turn) = rx.recv().await {
                 let update_id = turn.update_id;
-                let result =
-                    process_turn(shared.clone(), cancel.clone(), steer.clone(), turn).await;
+                let result = async {
+                    let proof = shared.store.private_turn_output(
+                        update_id,
+                        key,
+                        turn.request.from_user_id,
+                    )?;
+                    crate::telegram::SHARED_PRIVATE_OUTPUT
+                        .scope(
+                            proof,
+                            process_turn(shared.clone(), cancel.clone(), steer.clone(), turn),
+                        )
+                        .await
+                }
+                .await;
                 if result.as_ref().is_err_and(|error| {
                     error.is::<crate::store::review_settings::RejectedBeforeStart>()
                 }) {

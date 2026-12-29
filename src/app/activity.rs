@@ -222,7 +222,7 @@ impl Activity {
         let task_cancel = cancel.clone();
         let state = activity.clone();
         let wake = anchor_signal.clone();
-        tokio::spawn(async move {
+        crate::telegram::spawn_with_private_output(async move {
             // Cosmetic HTTP must not delay native/provider preparation or start.
             state.lock().await.tick().await;
             loop {
@@ -760,6 +760,9 @@ async fn delete(telegram: &TelegramClient, chat_id: i64, message_id: i64) -> boo
 
 pub(super) async fn recover(store: &Store, telegram: &TelegramClient) -> Result<()> {
     for (turn_id, chat_id, message_id) in store.activity_messages()? {
+        if store.turn_was_private_shared(turn_id)? {
+            continue;
+        }
         if let Some(message_id) = message_id {
             if !delete(telegram, chat_id, message_id).await {
                 // Remove the animated claim even if deletion is no longer allowed.

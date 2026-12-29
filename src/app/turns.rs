@@ -37,7 +37,15 @@ pub(super) async fn process_turn(
             bail!("late question dispatch held: binding, stop or uncertainty");
         }
     }
-    let mut session = resolve_session_codex_binding_from_history(&shared, session)?;
+    let private_output = crate::telegram::scoped_private_output();
+    let private_shared = private_output.is_some();
+    let private_peer =
+        private_shared && shared.store.private_link_owner(session.key)? != authority_owner;
+    let mut session = if private_shared {
+        session
+    } else {
+        resolve_session_codex_binding_from_history(&shared, session)?
+    };
     let withdrawal = shared.store.owner_stop_note(session.id)?;
     if !shared.config.telegram.dialog_control_v1 && queued.review_settings_guard.is_none() {
         shared.store.set_session_busy(session.key, true)?;
@@ -124,10 +132,14 @@ pub(super) async fn process_turn(
             cancel.clone(),
         ))
     };
-    let limits_inline = cached_limits_for_turn(&shared, || {
-        find_latest_limits_snapshot(&default_codex_home())
-    })
-    .and_then(|snapshot| format_limits_inline(&snapshot));
+    let limits_inline = if private_peer {
+        None
+    } else {
+        cached_limits_for_turn(&shared, || {
+            find_latest_limits_snapshot(&default_codex_home())
+        })
+        .and_then(|snapshot| format_limits_inline(&snapshot))
+    };
     let turn_banner = turn_start_banner(limits_inline, &session);
     let thinking_text = "⏳";
     let placeholder_text = render_placeholder_html(thinking_text, turn_banner.as_deref());
@@ -253,13 +265,13 @@ pub(super) async fn process_turn(
     let runner = shared
         .codex
         .clone()
-        .with_exact_existing_resume(catalog_bound);
+        .with_exact_existing_resume(catalog_bound || private_shared);
     // A bounded ordered UI consumer owns delivery. Provider notifications never
     // await its HTTP calls or mutex. Authorization/question IO remains awaited.
     let (ui_tx, mut ui_rx) = mpsc::channel::<CodexEvent>(128);
     let ui_sink = sink.clone();
     let ui_shared = shared.clone();
-    let ui_task = tokio::spawn(async move {
+    let ui_task = crate::telegram::spawn_with_private_output(async move {
         while let Some(event) = ui_rx.recv().await {
             let mut current = ui_sink.lock().await;
             if let Err(error) = current.handle_event(event).await {
@@ -324,6 +336,9 @@ pub(super) async fn process_turn(
                                 Ok(CodexEventOutcome::None)
                             }
                             CodexEvent::ApprovalRequest(request) => {
+                                if private_shared {
+                                    return Ok(CodexEventOutcome::Approval(CodexApprovalDecision::Decline));
+                                }
                                 let _=ui_tx.try_send(CodexEvent::RuntimeState(crate::codex::RuntimeState::Waiting));
                                 let decision = request_telegram_approval(
                                     shared,
@@ -745,6 +760,10 @@ fn notify_pre_codex_rate_limit(
     retry_after: u64,
     can_retry: bool,
 ) {
+    if crate::telegram::scoped_private_output().is_some() {
+        // A later generic retry button would not have a qualified initiating turn.
+        return;
+    }
     tokio::spawn(async move {
         let mut wait_seconds = retry_after.saturating_add(1);
         for attempt in 0..3 {
@@ -1765,7 +1784,7 @@ fn spawn_chat_action_task(
     thread_id: Option<i64>,
     cancel: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    crate::telegram::spawn_with_private_output(async move {
         while !cancel.is_cancelled() {
             if let Err(error) = telegram
                 .send_chat_action(chat_id, thread_id, ChatAction::Typing)

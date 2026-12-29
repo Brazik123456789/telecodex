@@ -99,6 +99,7 @@ fn sample_config(db_path: PathBuf, default_cwd: PathBuf) -> Config {
             prepared_material_steer_v1: false,
             group_material_v1: false,
             group_control_v1: false,
+            shared_private_identity: None,
             dialog_control_v1: false,
             bot_token: Some("test-token".to_string()),
             bot_token_env: None,

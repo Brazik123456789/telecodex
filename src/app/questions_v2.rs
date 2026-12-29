@@ -169,7 +169,7 @@ pub(super) async fn begin(
             responder,
         },
     );
-    tokio::spawn(async move {
+    crate::telegram::spawn_with_private_output(async move {
         if display(&shared, &set).await.is_err() {
             // No request content, opaque tokens or private transport details in logs.
             tracing::warn!("question v2 display incomplete; durable state retained without replay");

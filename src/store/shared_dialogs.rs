@@ -55,7 +55,7 @@ impl Store {
         let conn = self.conn.lock().unwrap();
         let row: Option<(i64, String)> = conn
             .query_row(
-                "SELECT owner_id,receipt FROM shared_dialog_links WHERE link_id=?1",
+                "SELECT owner_id,receipt FROM shared_dialog_links WHERE link_id=?1 AND NOT EXISTS(SELECT 1 FROM shared_private_links p WHERE p.link_id=?1)",
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -71,7 +71,7 @@ impl Store {
 
     pub fn shared_session(&self, key: SessionKey, owner: i64) -> Result<Value> {
         let conn = self.conn.lock().unwrap();
-        let row:Option<(i64,String,String,Option<i64>)>=conn.query_row("SELECT l.owner_id,l.receipt,l.lane_state,l.lane_session_id FROM shared_dialog_links l JOIN sessions s ON s.id IN(l.source_session_id,l.target_session_id) WHERE s.chat_id=?1 AND s.thread_id=?2",params![key.chat_id,key.thread_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
+        let row:Option<(i64,String,String,Option<i64>)>=conn.query_row("SELECT l.owner_id,l.receipt,l.lane_state,l.lane_session_id FROM shared_dialog_links l JOIN sessions s ON s.id IN(l.source_session_id,l.target_session_id) WHERE s.chat_id=?1 AND s.thread_id=?2 AND NOT EXISTS(SELECT 1 FROM shared_private_links p WHERE p.link_id=l.link_id)",params![key.chat_id,key.thread_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
         let Some((actual, receipt, state, lane)) = row else {
             return Ok(json!({"status":"absent"}));
         };
@@ -168,12 +168,33 @@ impl Store {
         let Some((link, session, owner, lane, state)) = row else {
             return Ok("unlinked");
         };
-        anyhow::ensure!(
-            key.chat_id < 0 || (key.chat_id == owner && author == owner),
-            "private shared owner differs"
-        );
-        let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM incoming_updates WHERE update_id=?1 AND status='processing' AND instance_id=?2 AND COALESCE(json_extract(payload_json,'$.message.chat.id'),json_extract(payload_json,'$.callback_query.message.chat.id'))=?3 AND COALESCE(json_extract(payload_json,'$.message.message_thread_id'),json_extract(payload_json,'$.callback_query.message.message_thread_id'),0)=?4 AND COALESCE(json_extract(payload_json,'$.message.from.id'),json_extract(payload_json,'$.callback_query.from.id'))=?5)",params![update,self.instance_id,key.chat_id,key.thread_id,author],|r|r.get(0))?;
-        anyhow::ensure!(valid, "shared input scope/author/state changed");
+        let payload: Option<String> = tx.query_row("SELECT payload_json FROM incoming_updates WHERE update_id=?1 AND status='processing' AND instance_id=?2 AND COALESCE(json_extract(payload_json,'$.message.chat.id'),json_extract(payload_json,'$.callback_query.message.chat.id'))=?3 AND COALESCE(json_extract(payload_json,'$.message.message_thread_id'),json_extract(payload_json,'$.callback_query.message.message_thread_id'),0)=?4 AND COALESCE(json_extract(payload_json,'$.message.from.id'),json_extract(payload_json,'$.callback_query.from.id'))=?5",params![update,self.instance_id,key.chat_id,key.thread_id,author],|r|r.get(0)).optional()?;
+        let payload = payload.context("shared input scope/author/state changed")?;
+        if let Some(receipt) = Self::private_link(&tx, &link)? {
+            let input: crate::telegram::Update = serde_json::from_str(&payload)?;
+            let question =
+                input.brazikai_question_reply.is_some() || input.callback_query.is_some();
+            let Some(input) = input.brazikai_shared_private_input else {
+                return Ok("denied");
+            };
+            if input.actor_id != author || !Self::private_input_matches(&receipt, &input, session) {
+                return Ok("denied");
+            }
+            if state == "busy" && !question {
+                let already_claimed: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM shared_dialog_claims WHERE update_id=?1 AND link_id=?2 AND session_id=?3 AND state='active')",
+                    params![update, link, session], |r| r.get(0),
+                )?;
+                if !already_claimed {
+                    return Ok("busy");
+                }
+            }
+        } else {
+            anyhow::ensure!(
+                key.chat_id < 0 || (key.chat_id == owner && author == owner),
+                "private shared owner differs"
+            );
+        }
         if key.chat_id < 0 && author != owner {
             let granted:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM group_input_authority a JOIN group_bindings g ON g.session_id=a.session_id AND g.binding_epoch=a.binding_epoch WHERE a.update_id=?1 AND a.session_id=?2 AND a.owner_id=?3 AND a.author_id=?4 AND g.owner_id=?3)",params![update,session,owner,author],|r|r.get(0))?;
             anyhow::ensure!(granted, "shared group authority changed");
