@@ -606,8 +606,9 @@ def scenario(binary, mode):
         assert sum(m.get('method') == 'turn/start' for m in j.rpc)==(2 if mode == 'two_topics' else 1)
         j.wait(lambda: all(r==(0,) for r in j.row('SELECT busy FROM sessions')))
         if mode == 'disconnect':
-            for update_id in (option_id, answer_id):
-                assert j.row('SELECT status FROM incoming_updates WHERE update_id=?',(update_id,))==[('undetermined',)]
+            # The session becomes idle before turn finalization commits the update statuses.
+            j.wait(lambda: j.row('SELECT status FROM incoming_updates WHERE update_id IN (?, ?)',
+                                 (option_id, answer_id)) == [('undetermined',), ('undetermined',)])
             j.stop(); j.start(); j.admit('late answer',reply=second[0]['message_id']); j.admit('/questions')
             j.wait(lambda: any('No pending questions' in m[1]['text'] for m in j.messages))
             assert j.answers == [expected]
