@@ -26,7 +26,7 @@ import sys
 import threading
 import time
 
-root = pathlib.Path(__file__).parent
+root = pathlib.Path(__file__).resolve().parent
 if sys.argv[1:] == ['login', 'status']:
     print('Logged in using synthetic local auth')
     sys.exit(0)
@@ -100,7 +100,7 @@ for line in sys.stdin:
 
 def run(binary):
     with tempfile.TemporaryDirectory(prefix='native-shared-private-') as name:
-        root = pathlib.Path(name)
+        root = pathlib.Path(name).resolve()
         db_path = root / 'state.sqlite'
         fake = root / 'codex'
         fake.write_text(NATIVE)
