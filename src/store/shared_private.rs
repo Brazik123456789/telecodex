@@ -33,6 +33,15 @@ impl Store {
             [format!("{}:{}", key.chat_id, key.thread_id)], |r| r.get(0))?)
     }
 
+    pub fn private_source_key(&self, link_id: &str, member: i64) -> Result<SessionKey> {
+        Ok(self.conn.lock().unwrap().query_row(
+            "SELECT s.chat_id,s.thread_id FROM shared_private_links p JOIN shared_dialog_links l USING(link_id)
+             JOIN sessions s ON s.id=l.source_session_id WHERE p.link_id=?1 AND ?2 IN(l.source_session_id,l.target_session_id)",
+            params![link_id, member],
+            |r| Ok(SessionKey { chat_id: r.get(0)?, thread_id: r.get(1)? }),
+        )?)
+    }
+
     pub fn turn_was_private_shared(&self, turn_id: i64) -> Result<bool> {
         Ok(self.conn.lock().unwrap().query_row(
             "SELECT EXISTS(SELECT 1 FROM incoming_updates u JOIN shared_dialog_claims c USING(update_id)
@@ -162,13 +171,12 @@ impl Store {
         Self::group_scope_uncertainty(tx, source, update)?;
         Self::group_scope_uncertainty(tx, target, update)?;
         let source_settings = Self::settings_for_session(tx, sid)?;
-        // Independent local history and delivery address. The peer receives a read-only
-        // native profile with no approval path or extra writable directories.
+        // Give the second address its own local history and the source execution profile.
         tx.execute(
             "INSERT INTO sessions(chat_id,thread_id,codex_thread_id,cwd,model,reasoning_effort,service_tier,collaboration_mode,
               session_prompt,sandbox_mode,approval_policy,search_mode,add_dirs_json,creator_user_id,created_at,updated_at,manual_generation)
              SELECT ?2,?3,codex_thread_id,cwd,model,reasoning_effort,service_tier,collaboration_mode,
-              session_prompt,'read-only','never','disabled','[]',?2,?4,?4,1 FROM sessions WHERE id=?1",
+              session_prompt,sandbox_mode,approval_policy,search_mode,add_dirs_json,?2,?4,?4,1 FROM sessions WHERE id=?1",
             params![sid, target.chat_id, target.thread_id, now_string()],
         )?;
         let tid = tx.last_insert_rowid();

@@ -39,12 +39,39 @@ pub(super) async fn process_turn(
     }
     let private_output = crate::telegram::scoped_private_output();
     let private_shared = private_output.is_some();
-    let private_peer =
-        private_shared && shared.store.private_link_owner(session.key)? != authority_owner;
-    let mut session = if private_shared {
-        session
+    let (mut session, private_peer) = if let Some(output) = private_output {
+        let source_key = shared
+            .store
+            .private_source_key(&output.input.link_id, session.id)?;
+        let mut session = session;
+        let private_peer = source_key != session.key;
+        if private_peer {
+            let source = shared
+                .store
+                .get_session(source_key)?
+                .context("private source session missing")?;
+            anyhow::ensure!(
+                source.cwd == session.cwd && source.codex_thread_id == session.codex_thread_id,
+                "private source binding differs"
+            );
+            // Use the effective source profile even for links created by an earlier build.
+            // The local session ID and key still identify the requester and output address.
+            session.model = source.model;
+            session.reasoning_effort = source.reasoning_effort;
+            session.session_prompt = source.session_prompt;
+            session.sandbox_mode = source.sandbox_mode;
+            session.approval_policy = source.approval_policy;
+            session.search_mode = source.search_mode;
+            session.add_dirs = source.add_dirs;
+            session.service_tier = source.service_tier;
+            session.collaboration_mode = source.collaboration_mode;
+        }
+        (session, private_peer)
     } else {
-        resolve_session_codex_binding_from_history(&shared, session)?
+        (
+            resolve_session_codex_binding_from_history(&shared, session)?,
+            false,
+        )
     };
     let withdrawal = shared.store.owner_stop_note(session.id)?;
     if !shared.config.telegram.dialog_control_v1 && queued.review_settings_guard.is_none() {

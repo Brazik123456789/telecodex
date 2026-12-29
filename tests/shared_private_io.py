@@ -105,6 +105,8 @@ def run(binary):
         fake = root / 'codex'
         fake.write_text(NATIVE)
         fake.chmod(0o700)
+        source_extra = root / 'source-extra'
+        source_extra.mkdir()
         pending, sent, responses = [], [], {}
         origins, violations, ownership = {}, [], {}
         lock = threading.Lock()
@@ -216,6 +218,8 @@ account_id="{worker['accountId']}"
 [codex]
 binary="{fake}"
 default_cwd="{root}"
+default_sandbox="read-only"
+default_search_mode="disabled"
 auto_attach_latest_history=false
 import_cli_history=false
 import_desktop_history=false
@@ -272,11 +276,15 @@ import_desktop_history=false
                 return None
             return wait(lambda: responses.get(nonce))
 
-        def starts():
+        def requests(method):
             path = root / 'rpc.log'
             if not path.exists():
                 return []
-            return [json.loads(line) for line in path.read_text().splitlines() if '"method": "turn/start"' in line]
+            return [row for line in path.read_text().splitlines()
+                    if (row := json.loads(line)).get('method') == method]
+
+        def starts():
+            return requests('turn/start')
 
         link = str(uuid.uuid4())
         try:
@@ -284,6 +292,12 @@ import_desktop_history=false
             complete(submit({'message': message('seed')}), 'settled')
             sid, epoch, thread = query('SELECT id,manual_generation,codex_thread_id FROM sessions')[0]
             assert thread == 'fixture-native-history'
+            # Emulate an existing working conversation with settings different from installation defaults.
+            with sqlite3.connect(db_path) as db:
+                db.execute("""UPDATE sessions SET model='source-model', reasoning_effort='high',
+                    sandbox_mode='workspace-write', approval_policy='on-request', search_mode='cached',
+                    session_prompt='Source workspace instructions', service_tier='fast', add_dirs_json=?
+                    WHERE id=?""", (json.dumps([str(source_extra)]), sid))
             before_link = {'sourceScope': '100:0', 'targetScope': '200:7', 'targetActorId': 200,
                            'expectedSessionId': sid, 'expectedBindingEpoch': epoch, 'expectedThreadId': thread}
             assert control('link', {**before_link, 'expectedBindingEpoch': epoch + 1})['error']['code']
@@ -362,6 +376,23 @@ import_desktop_history=false
                 assert matched and all(p['chat_id'] == chat for p in matched), matched
             assert not violations, violations
 
+            seeded, source_start, peer_start = [r['params'] for r in starts()]
+            assert seeded['sandboxPolicy']['type'] == 'readOnly' and seeded['approvalPolicy'] == 'never'
+            want_profile = {
+                'cwd': str(root), 'model': 'source-model', 'effort': 'high', 'approvalPolicy': 'on-request',
+                'config': {'web_search': 'cached'}, 'serviceTier': 'fast',
+                'sandboxPolicy': {'type': 'workspaceWrite', 'writableRoots': [str(root), str(source_extra)],
+                                  'networkAccess': True, 'excludeTmpdirEnvVar': False, 'excludeSlashTmp': False},
+            }
+            for params in (source_start, peer_start):
+                assert {field: params[field] for field in want_profile} == want_profile
+            source_resume, peer_resume = [r['params'] for r in requests('thread/resume')]
+            assert source_resume == peer_resume
+            assert source_resume['sandbox'] == 'workspace-write' and source_resume['approvalPolicy'] == 'on-request'
+            assert 'Source workspace instructions' in source_resume['developerInstructions']
+            assert query("SELECT t.session_id,t.from_user_id FROM incoming_updates u JOIN turns t ON t.id=u.turn_id WHERE u.update_id IN (?,?) ORDER BY u.update_id", (owner, peer)) == [
+                (receipt['sourceSessionId'], 100), (receipt['targetSessionId'], 200)]
+
             stop()
             start()
             assert control('status')['result'] == receipt
@@ -379,7 +410,7 @@ import_desktop_history=false
             assert not violations, violations
             assert len(starts()) == 5
             assert all(r['params']['threadId'] == thread for r in starts())
-            print('shared-private native IO PASS (two topics, signed material, question, file, revoke, UNKNOWN, restart)')
+            print('shared-private native IO PASS (profile parity, two topics, signed material, question, file, revoke, UNKNOWN, restart)')
         finally:
             if process:
                 stop()
